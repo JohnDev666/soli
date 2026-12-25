@@ -87,6 +87,7 @@ data class UiState(
     val adminPayments: List<Payment> = emptyList(),
     val activePayment: Payment? = null,
     val inviteCode: String? = null,
+    val savingPermissions: Boolean = false,
     val connected: Boolean = false,
     val loading: Boolean = false,
     val error: String? = null,
@@ -259,11 +260,22 @@ class AppViewModel(app: Application) : AndroidViewModel(app) {
     private fun refreshSelectedGuild() {
         val id = _state.value.selectedGuildId ?: return
         viewModelScope.launch {
-            runCatching { api.guild(id) }.getOrNull()?.let { res ->
-                _state.update { s ->
-                    s.copy(guilds = s.guilds.map { if (it.id == id) res.guild else it })
-                }
+            val res = runCatching { api.guild(id) }.getOrNull() ?: return@launch
+            var selectFirst: String? = null
+            _state.update { s ->
+                val visible = res.guild.channels
+                val stillVisible =
+                    s.selectedChannelId != null && visible.any { it.id == s.selectedChannelId }
+                if (!stillVisible) selectFirst = visible.firstOrNull()?.id
+                s.copy(
+                    guilds = s.guilds.map { if (it.id == id) res.guild else it },
+                    // Se o canal aberto deixou de ser visível (ou foi restrito), sai dele.
+                    selectedChannelId = if (stillVisible) s.selectedChannelId else null,
+                    messages = if (stillVisible) s.messages else emptyList(),
+                    typingUsers = if (stillVisible) s.typingUsers else emptyList(),
+                )
             }
+            selectFirst?.let { selectChannel(it) }
         }
     }
 
@@ -343,12 +355,12 @@ class AppViewModel(app: Application) : AndroidViewModel(app) {
 
     // --------------------------------- Cargos -------------------------------
 
-    fun createRole(name: String, color: String) {
+    fun createRole(name: String, color: String, manageMessages: Boolean = false) {
         val guildId = _state.value.selectedGuildId ?: return
         if (name.isBlank()) return
         viewModelScope.launch {
             try {
-                val res = api.createRole(guildId, name.trim(), color)
+                val res = api.createRole(guildId, name.trim(), color, manageMessages)
                 _state.update { s ->
                     s.copy(
                         guilds = s.guilds.map { g ->
@@ -360,6 +372,59 @@ class AppViewModel(app: Application) : AndroidViewModel(app) {
                     )
                 }
             } catch (e: Exception) {
+                showError(e)
+            }
+        }
+    }
+
+    /** Liga/desliga "pode apagar mensagens de outros" em um cargo. */
+    fun setRoleManageMessages(roleId: String, manageMessages: Boolean) {
+        val guildId = _state.value.selectedGuildId ?: return
+        viewModelScope.launch {
+            try {
+                val res = api.updateRoleManageMessages(roleId, manageMessages)
+                _state.update { s ->
+                    s.copy(
+                        guilds = s.guilds.map { g ->
+                            if (g.id != guildId) g
+                            else g.copy(
+                                roles = g.roles.map { if (it.id == roleId) res.role else it },
+                                members = g.members.map { m ->
+                                    m.copy(roles = m.roles.map { if (it.id == roleId) res.role else it })
+                                },
+                            )
+                        },
+                    )
+                }
+                // Recalcula os canais: a permissão efetiva pode ter mudado.
+                refreshSelectedGuild()
+            } catch (e: Exception) {
+                showError(e)
+            }
+        }
+    }
+
+    /** Ajusta uma exceção de permissão do canal (cargo ou "@todos"). */
+    fun setChannelOverwrite(channelId: String, targetId: String, allow: Int, deny: Int) {
+        val guildId = _state.value.selectedGuildId ?: return
+        if (_state.value.savingPermissions) return
+        viewModelScope.launch {
+            _state.update { it.copy(savingPermissions = true) }
+            try {
+                val res = api.setChannelOverwrite(channelId, targetId, allow, deny)
+                _state.update { s ->
+                    s.copy(
+                        savingPermissions = false,
+                        guilds = s.guilds.map { g ->
+                            if (g.id != guildId) g
+                            else g.copy(
+                                channels = g.channels.map { if (it.id == channelId) res.channel else it },
+                            )
+                        },
+                    )
+                }
+            } catch (e: Exception) {
+                _state.update { it.copy(savingPermissions = false) }
                 showError(e)
             }
         }
@@ -1100,6 +1165,12 @@ class AppViewModel(app: Application) : AndroidViewModel(app) {
             }
 
             "member.join", "member.leave", "member.update", "role.create", "role.delete" -> {
+                val guildId = (event.data as? JsonObject)?.get("guildId")?.jsonPrimitive?.contentOrNull
+                if (guildId != null && guildId == _state.value.selectedGuildId) refreshSelectedGuild()
+            }
+
+            // Cargos/permissões mudaram: recarrega canais (com as permissões novas) e o resto do servidor.
+            "guild.refresh" -> {
                 val guildId = (event.data as? JsonObject)?.get("guildId")?.jsonPrimitive?.contentOrNull
                 if (guildId != null && guildId == _state.value.selectedGuildId) refreshSelectedGuild()
             }

@@ -1,5 +1,6 @@
 import type { ServerWebSocket, WebSocketHandler } from "bun";
 import { db } from "./db";
+import { PERM, channelViewerIds, effectivePermissions } from "./permissions";
 
 export type WsData = { userId: string };
 type Socket = ServerWebSocket<WsData>;
@@ -99,12 +100,10 @@ export function websocketHandlers(): WebSocketHandler<WsData> {
           .query<{ guild_id: string }, [string]>("SELECT guild_id FROM channels WHERE id = ?")
           .get(msg.channelId);
         if (!row) return;
-        const member = db
-          .query("SELECT 1 FROM members WHERE guild_id = ? AND user_id = ?")
-          .get(row.guild_id, ws.data.userId);
-        if (!member) return;
-        hub.broadcastGuild(
-          row.guild_id,
+        const perms = effectivePermissions(row.guild_id, msg.channelId, ws.data.userId);
+        if ((perms & (PERM.VIEW | PERM.SEND)) !== (PERM.VIEW | PERM.SEND)) return;
+        hub.sendToUsers(
+          channelViewerIds(row.guild_id, msg.channelId),
           { type: "typing.start", data: { channelId: msg.channelId, userId: ws.data.userId } },
           ws.data.userId,
         );

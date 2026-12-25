@@ -19,6 +19,23 @@ data class Role(
     val name: String,
     val color: String = "#7C6CFF",
     val position: Int = 0,
+    val manageMessages: Boolean = false,
+)
+
+/** Bits de permissão por canal (mesmos valores do servidor). */
+object ChannelPerms {
+    const val VIEW = 1
+    const val SEND = 2
+    const val ATTACH = 4
+    const val MANAGE = 8
+    const val EVERYONE = "everyone"
+}
+
+@Serializable
+data class ChannelOverwrite(
+    val targetId: String,
+    val allow: Int = 0,
+    val deny: Int = 0,
 )
 
 @Serializable
@@ -51,6 +68,10 @@ data class Channel(
     val name: String,
     val type: String = "text",
     val position: Int = 0,
+    /** Permissões efetivas do usuário logado neste canal (bits de ChannelPerms). */
+    val permissions: Int = 15,
+    /** Só vem preenchido para o dono do servidor (para editar na tela de permissões). */
+    val overwrites: List<ChannelOverwrite> = emptyList(),
 )
 
 @Serializable

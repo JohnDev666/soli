@@ -1,8 +1,20 @@
 {
-  "version": "0.5.0",
-  "versionCode": 5,
-  "apk": "soli-0.5.0.apk",
+  "version": "0.6.0",
+  "versionCode": 6,
+  "apk": "soli-0.6.0.apk",
   "notes": [
+    {
+      "version": "0.6.0",
+      "date": "25/12/2026",
+      "items": [
+        "Permissões por canal: o dono toca no chip \"Permissões\" acima das mensagens para escolher quem pode ver o canal, enviar mensagens, anexar imagens e apagar mensagens de outros.",
+        "Exceções por @todos e por cargo, com Padrão / Permitir / Negar; o cargo do membro vale mais que @todos e o dono do servidor sempre vê tudo.",
+        "Canais sem permissão de ver somem da lista na hora (também em tempo real), sem vazar mensagens nem o \"digitando…\".",
+        "Sem permissão de enviar, o campo de texto vira um aviso de canal somente leitura; sem permissão de anexar, o botão de imagem some.",
+        "Cargos ganharam a opção \"Pode apagar mensagens de outros\" (ao criar ou marcando na lista de cargos).",
+        "Abrir um canal restrito mostra um cadeado no chip, e apagar mensagem de outro membro passa a respeitar cargo/dono (a própria mensagem você sempre pode apagar)."
+      ]
+    },
     {
       "version": "0.5.0",
       "date": "25/12/2026",

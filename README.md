@@ -66,11 +66,18 @@ Garantias: só admin confirma (checado no servidor), confirmar duas vezes não d
 - Os limites ficam centralizados em `server/src/limits.ts`. Se um Soli+ expirar e você estiver acima do limite gratuito, **nada é apagado**: você só não consegue criar novos servidores/cargos até renovar.
 - A descrição do plano no banco também é atualizada ao iniciar o servidor.
 
-## 3. Cargos
+## 3. Cargos e permissões
 
 - No servidor do qual você é dono, toque no ícone de **cargos** (medalha) na barra do topo para criar/apagar cargos (nome + cor).
 - Em **Membros**, cada membro tem o botão *Cargos* para marcar/desmarcar cargos.
-- Os cargos aparecem como etiquetas coloridas na lista de membros. Permissões por cargo (ex.: quem pode apagar mensagens) ainda não existem — é o próximo passo natural.
+- Os cargos aparecem como etiquetas coloridas na lista de membros.
+- Cada cargo tem a opção **“Pode apagar mensagens de outros”** (marcada ao criar ou na lista de cargos).
+- **Permissões por canal (0.6.0)**: com um canal aberto, o dono toca no chip **Permissões** (cadeado) acima das mensagens e escolhe *@todos* ou um cargo. Para cada permissão — **Ver canal**, **Enviar mensagens**, **Anexar imagens** e **Apagar mensagens de outros** — há três opções: *Padrão* (volta ao normal), *Permitir* ou *Negar*.
+  - O dono do servidor sempre vê e faz tudo; para os demais, o padrão é ver + enviar + anexar.
+  - Exceções do cargo do membro valem mais que as de *@todos* (em conflito de cargos, vence o mais recente).
+  - Canal negado para *@todos* mostra um cadeado no chip e some para quem não pode ver — inclusive em tempo real: mensagens, eventos e “digitando…” não vazam para quem não vê o canal.
+  - Sem *Enviar*, o campo de texto vira um aviso de canal somente leitura; sem *Anexar*, o botão de imagem some; sem *Apagar mensagens de outros*, só o autor, cargos com essa permissão e o dono apagam mensagens (a própria mensagem o autor sempre pode apagar; mensagens do bot nunca).
+- Rotas: `PUT /channels/:id/permissions/:targetId` (dono; `targetId` é `everyone` ou o id de um cargo; corpo `{ allow, deny }` em máscara de bits), `POST/PATCH /guilds/:id/roles` e `PATCH /roles/:id` (`manageMessages`).
 
 ## 4. Soli Bot
 
@@ -121,7 +128,7 @@ Pré-requisitos (já instalados neste Termux): `openjdk-21`, `aapt2`, Android SD
 - Cadastro/login (Argon2id, sessão de 30 dias), primeiro usuário admin
 - Servidores, canais de texto, convites, membros online
 - Mensagens em tempo real, histórico com paginação, apagar mensagem, indicador de "digitando…"
-- **Cargos** com cor, atribuição a membros e limites por plano
+- **Cargos** com cor, atribuição a membros, limites por plano e **permissões (0.6.0)**: exceções por @todos/cargo em cada canal para ver, enviar, anexar e apagar mensagens de outros, com canal privado e “somente leitura” aplicados no servidor e no app
 - **Amigos** (busca por @usuário, pedidos, aceitar/recusar/cancelar, desfazer) e **DMs** em tempo real com imagens e “digitando…”. Na tela de Amigos há abas internas **Conversas / Amigos / Pedidos** com contadores
 - **Visual e experiência (0.5.0)**: tema **claro, escuro ou seguir o sistema** (Perfil → Aparência), cores/tipografia/formas próprias, splash com a marca, mensagens agrupadas por autor com separadores de data (Hoje/Ontem), avatar e balões com degradê, envio otimista (“enviando…” / “falhou — toque para tentar de novo”), segurar mensagem para copiar/apagar, tocar na imagem para ampliar, prévia do anexo antes de enviar, indicador “digitando…” animado, botão de ir para o fim, estados vazios e skeletons, confirmação antes de ações destrutivas e feedback “Copiado!”
 - Upload de imagens (PNG/JPG/GIF/WEBP; 8 MB, ou 25 MB para assinantes Soli+)
@@ -133,7 +140,7 @@ Pré-requisitos (já instalados neste Termux): `openjdk-21`, `aapt2`, Android SD
 ## 9. Próximos passos
 
 - [ ] Voz (LiveKit Android SDK) e compartilhamento de tela
-- [ ] Permissões por cargo (quem apaga mensagens, quem cria canais etc.)
+- [ ] Mais permissões por cargo (criar canais, gerenciar cargos, mencionar @todos etc.)
 - [ ] Notificações push (FCM) e ícone de não lidas no app (hoje o contador de DMs/pedidos só aparece com o app aberto)
 - [ ] Cobrança Pix automática via PSP (webhook) — o modelo de pagamentos já está pronto
 - [ ] Deploy em VPS com HTTPS e remover `usesCleartextTraffic`

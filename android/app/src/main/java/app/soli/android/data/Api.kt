@@ -110,12 +110,37 @@ class Api {
 
     // ------------------------------ Cargos ----------------------------------
 
-    suspend fun createRole(guildId: String, name: String, color: String): RoleResponse =
-        post("/guilds/$guildId/roles", json.encodeToString(RoleBody(name, color)))
+    suspend fun createRole(
+        guildId: String,
+        name: String,
+        color: String,
+        manageMessages: Boolean = false,
+    ): RoleResponse =
+        post("/guilds/$guildId/roles", json.encodeToString(RoleBody(name, color, manageMessages)))
+
+    suspend fun updateRoleManageMessages(roleId: String, manageMessages: Boolean): RoleResponse =
+        json.decodeFromString(
+            call("PATCH", "/roles/$roleId", json.encodeToString(RoleManageBody(manageMessages))),
+        )
 
     suspend fun deleteRole(roleId: String) {
         call("DELETE", "/roles/$roleId")
     }
+
+    /** Define a exceção de permissões de um cargo (ou "@todos") no canal. */
+    suspend fun setChannelOverwrite(
+        channelId: String,
+        targetId: String,
+        allow: Int,
+        deny: Int,
+    ): ChannelResponse =
+        json.decodeFromString(
+            call(
+                "PUT",
+                "/channels/$channelId/permissions/$targetId",
+                json.encodeToString(OverwriteBody(allow, deny)),
+            ),
+        )
 
     suspend fun assignRole(guildId: String, userId: String, roleId: String): MemberRolesResponse =
         post("/guilds/$guildId/members/$userId/roles", json.encodeToString(RoleIdBody(roleId)))
@@ -290,7 +315,13 @@ class Api {
     private data class PlanBody(val planCode: String)
 
     @kotlinx.serialization.Serializable
-    private data class RoleBody(val name: String, val color: String)
+    private data class RoleBody(val name: String, val color: String, val manageMessages: Boolean)
+
+    @kotlinx.serialization.Serializable
+    private data class RoleManageBody(val manageMessages: Boolean)
+
+    @kotlinx.serialization.Serializable
+    private data class OverwriteBody(val allow: Int, val deny: Int)
 
     @kotlinx.serialization.Serializable
     private data class RoleIdBody(val roleId: String)

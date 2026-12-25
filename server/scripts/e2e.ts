@@ -297,6 +297,179 @@ check("remove cargo do membro", unassign.status === 200 && unassign.json.roles.l
 const delRole = await api("DELETE", `/roles/${roleIds[1]}`, adminToken);
 check("dono apaga cargo", delRole.status === 200);
 
+// ---------------- Permissões por cargo e por canal ----------------
+const PERM_VIEW = 1, PERM_SEND = 2, PERM_ATTACH = 4, PERM_MANAGE = 8;
+const adminPermSock = openSocket(adminToken);
+await waitFor(adminPermSock.events, (e) => e.type === "ready");
+
+const channelRes = await api("POST", `/guilds/${guildId}/channels`, adminToken, { name: "secreto" });
+check(
+  "dono cria canal novo com permissões totais",
+  channelRes.status === 201 &&
+    channelRes.json.channel.permissions === 15 &&
+    Array.isArray(channelRes.json.channel.overwrites) &&
+    channelRes.json.channel.overwrites.length === 0,
+  channelRes.json,
+);
+const secretId = channelRes.json.channel.id as string;
+
+const modRole = await api("POST", `/guilds/${guildId}/roles`, adminToken, {
+  name: "Moderador",
+  color: "#38bdf8",
+  manageMessages: true,
+});
+check(
+  "cargo criado com permissão de apagar mensagens",
+  modRole.status === 201 && modRole.json.role.manageMessages === true,
+  modRole.json,
+);
+const modRoleId = modRole.json.role.id as string;
+const toggleRole = await api("PATCH", `/roles/${modRoleId}`, adminToken, { manageMessages: false });
+check("dono altera permissão do cargo", toggleRole.status === 200 && toggleRole.json.role.manageMessages === false, toggleRole.json);
+await api("PATCH", `/roles/${modRoleId}`, adminToken, { manageMessages: true });
+const notOwnerPatch = await api("PATCH", `/roles/${modRoleId}`, userToken, { manageMessages: false });
+check("não-dono não altera permissão do cargo", notOwnerPatch.status === 403);
+
+let permDetail = await api("GET", `/guilds/${guildId}`, userToken);
+let secretForUser = permDetail.json.guild.channels.find((c: any) => c.id === secretId);
+check(
+  "membro comum vê o canal novo com permissões padrão",
+  !!secretForUser && secretForUser.permissions === 7 && secretForUser.overwrites === undefined,
+  secretForUser,
+);
+const notOwnerOverwrite = await api("PUT", `/channels/${secretId}/permissions/everyone`, userToken, { allow: 0, deny: PERM_VIEW });
+check("não-dono não altera permissões do canal", notOwnerOverwrite.status === 403);
+const overlap = await api("PUT", `/channels/${secretId}/permissions/everyone`, adminToken, { allow: PERM_VIEW, deny: PERM_VIEW });
+check("rejeita permitir e negar a mesma permissão", overlap.status === 400, overlap.json);
+const badRoleTarget = await api("PUT", `/channels/${secretId}/permissions/nao-existe`, adminToken, { allow: 1, deny: 0 });
+check("exceção para cargo inexistente é rejeitada", badRoleTarget.status === 404);
+
+const hide = await api("PUT", `/channels/${secretId}/permissions/everyone`, adminToken, { allow: 0, deny: PERM_VIEW });
+check(
+  "dono esconde o canal de @todos",
+  hide.status === 200 && hide.json.channel.overwrites.some((o: any) => o.targetId === "everyone" && o.deny === PERM_VIEW),
+  hide.json,
+);
+
+permDetail = await api("GET", `/guilds/${guildId}`, userToken);
+check("canal escondido some para o membro comum", !permDetail.json.guild.channels.some((c: any) => c.id === secretId));
+const permGuilds = await api("GET", "/guilds", userToken);
+const listedGuild = permGuilds.json.guilds.find((g: any) => g.id === guildId);
+check("lista de servidores também filtra canais invisíveis", listedGuild && !listedGuild.channels.some((c: any) => c.id === secretId));
+const hiddenRead = await api("GET", `/channels/${secretId}/messages`, userToken);
+check("membro não lê canal escondido", hiddenRead.status === 403 && /permissão/.test(hiddenRead.json.error ?? ""), hiddenRead.json);
+const hiddenSend = await api("POST", `/channels/${secretId}/messages`, userToken, { content: "oi" });
+check("membro não envia em canal escondido", hiddenSend.status === 403, hiddenSend.json);
+const secretMsg = await api("POST", `/channels/${secretId}/messages`, adminToken, { content: "segredo" });
+check("dono continua acessando o canal escondido", secretMsg.status === 201, secretMsg.json);
+sock.events.length = 0;
+const secretMsg2 = await api("POST", `/channels/${secretId}/messages`, adminToken, { content: "segredo 2" });
+const leaked = await waitFor(sock.events, (e) => e.type === "message.create" && e.data.channelId === secretId, 400);
+check("mensagem de canal escondido não vaza em tempo real", secretMsg2.status === 201 && leaked === null, leaked);
+adminPermSock.events.length = 0;
+sock.ws.send(JSON.stringify({ op: "typing", channelId: secretId }));
+const leakedTyping = await waitFor(adminPermSock.events, (e) => e.type === "typing.start" && e.data.channelId === secretId, 400);
+check("digitando em canal escondido não vaza", leakedTyping === null, leakedTyping);
+
+const show = await api("PUT", `/channels/${secretId}/permissions/everyone`, adminToken, { allow: PERM_VIEW, deny: 0 });
+check(
+  "dono libera ver de novo para @todos",
+  show.status === 200 && show.json.channel.overwrites.some((o: any) => o.targetId === "everyone" && o.allow === PERM_VIEW && o.deny === 0),
+  show.json,
+);
+const readAgain = await api("GET", `/channels/${secretId}/messages`, userToken);
+check(
+  "membro volta a ler o canal",
+  readAgain.status === 200 && readAgain.json.messages.some((m: any) => m.content === "segredo"),
+  readAgain.json,
+);
+
+await api("POST", `/guilds/${guildId}/members/${user.json.user.id}/roles`, adminToken, { roleId: modRoleId });
+permDetail = await api("GET", `/guilds/${guildId}`, userToken);
+secretForUser = permDetail.json.guild.channels.find((c: any) => c.id === secretId);
+check("cargo com apagar mensagens soma permissões", secretForUser?.permissions === 15, secretForUser);
+const adminMsg = await api("POST", `/channels/${secretId}/messages`, adminToken, { content: "apague-me" });
+const modDelete = await api("DELETE", `/messages/${adminMsg.json.message.id}`, userToken);
+check("cargo com permissão apaga mensagem de outro", modDelete.status === 200, modDelete.json);
+
+const denyManage = await api("PUT", `/channels/${secretId}/permissions/${modRoleId}`, adminToken, { allow: 0, deny: PERM_MANAGE });
+check("exceção do cargo nega apagar mensagens", denyManage.status === 200, denyManage.json);
+const adminMsg2 = await api("POST", `/channels/${secretId}/messages`, adminToken, { content: "não apague" });
+const modDeleteBlocked = await api("DELETE", `/messages/${adminMsg2.json.message.id}`, userToken);
+check("exceção do canal bloqueia apagar de outros", modDeleteBlocked.status === 403, modDeleteBlocked.json);
+const ownMsg = await api("POST", `/channels/${secretId}/messages`, userToken, { content: "minha" });
+const ownDel = await api("DELETE", `/messages/${ownMsg.json.message.id}`, userToken);
+check("autor ainda apaga a própria mensagem", ownDel.status === 200, ownDel.json);
+
+await api("PUT", `/channels/${secretId}/permissions/${modRoleId}`, adminToken, {
+  allow: PERM_MANAGE,
+  deny: PERM_SEND | PERM_ATTACH,
+});
+permDetail = await api("GET", `/guilds/${guildId}`, userToken);
+secretForUser = permDetail.json.guild.channels.find((c: any) => c.id === secretId);
+check(
+  "permissões efetivas refletem negar envio e anexo",
+  secretForUser?.permissions === (PERM_VIEW | PERM_MANAGE),
+  secretForUser,
+);
+const noSend = await api("POST", `/channels/${secretId}/messages`, userToken, { content: "sem permissão" });
+check("cargo sem envio é bloqueado no POST", noSend.status === 403 && /enviar mensagens/.test(noSend.json.error ?? ""), noSend.json);
+const stillReads = await api("GET", `/channels/${secretId}/messages`, userToken);
+check("cargo sem envio ainda pode ler", stillReads.status === 200);
+adminPermSock.events.length = 0;
+sock.ws.send(JSON.stringify({ op: "typing", channelId: secretId }));
+const noTypingEv = await waitFor(adminPermSock.events, (e) => e.type === "typing.start" && e.data.channelId === secretId, 400);
+check("digitando não é enviado sem permissão de envio", noTypingEv === null, noTypingEv);
+
+await api("PUT", `/channels/${secretId}/permissions/${modRoleId}`, adminToken, {
+  allow: PERM_MANAGE | PERM_SEND,
+  deny: PERM_ATTACH,
+});
+const textOk = await api("POST", `/channels/${secretId}/messages`, userToken, { content: "texto ok" });
+check("texto passa com envio permitido", textOk.status === 201, textOk.json);
+const attachBlocked = await api("POST", `/channels/${secretId}/messages`, userToken, { attachmentUrl: up.url });
+check("imagem bloqueada sem permissão de anexo", attachBlocked.status === 403 && /imagens/.test(attachBlocked.json.error ?? ""), attachBlocked.json);
+adminPermSock.events.length = 0;
+sock.ws.send(JSON.stringify({ op: "typing", channelId: secretId }));
+const typingOk = await waitFor(
+  adminPermSock.events,
+  (e) => e.type === "typing.start" && e.data.channelId === secretId && e.data.userId === user.json.user.id,
+);
+check("digitando chega quando há permissão de envio", !!typingOk, typingOk);
+
+// @todos negando "ver", mas o cargo do membro permitindo: o cargo libera o canal.
+await api("PUT", `/channels/${secretId}/permissions/everyone`, adminToken, { allow: 0, deny: PERM_VIEW });
+await api("PUT", `/channels/${secretId}/permissions/${modRoleId}`, adminToken, {
+  allow: PERM_VIEW | PERM_SEND | PERM_MANAGE,
+  deny: PERM_ATTACH,
+});
+permDetail = await api("GET", `/guilds/${guildId}`, userToken);
+secretForUser = permDetail.json.guild.channels.find((c: any) => c.id === secretId);
+check(
+  "cargo com permitir vê canal negado a @todos",
+  secretForUser?.permissions === (PERM_VIEW | PERM_SEND | PERM_MANAGE),
+  secretForUser,
+);
+const roleViewRead = await api("GET", `/channels/${secretId}/messages`, userToken);
+check("cargo liberado consegue ler o canal privado", roleViewRead.status === 200, roleViewRead.json);
+
+await api("PUT", `/channels/${secretId}/permissions/everyone`, adminToken, { allow: 0, deny: 0 });
+await api("PUT", `/channels/${secretId}/permissions/${modRoleId}`, adminToken, { allow: 0, deny: 0 });
+await api("DELETE", `/guilds/${guildId}/members/${user.json.user.id}/roles/${modRoleId}`, adminToken);
+const resetDetail = await api("GET", `/guilds/${guildId}`, adminToken);
+const secretForAdmin = resetDetail.json.guild.channels.find((c: any) => c.id === secretId);
+check(
+  "remover exceções zera overwrites",
+  secretForAdmin && Array.isArray(secretForAdmin.overwrites) && secretForAdmin.overwrites.length === 0,
+  secretForAdmin,
+);
+permDetail = await api("GET", `/guilds/${guildId}`, userToken);
+check(
+  "membro volta às permissões padrão",
+  permDetail.json.guild.channels.find((c: any) => c.id === secretId)?.permissions === 7,
+);
+adminPermSock.ws.close();
+
 // ---------------- Soli Bot ----------------
 const botMsgs = await api("GET", `/channels/${channelId}/messages?limit=100`, adminToken);
 const botWelcome = botMsgs.json.messages.find((m: any) => m.author.isBot && m.content.includes("Boas-vindas"));

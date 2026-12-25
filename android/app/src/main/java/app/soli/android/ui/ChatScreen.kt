@@ -38,11 +38,13 @@ import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.verticalScroll
 import androidx.compose.material.icons.Icons
+import androidx.compose.material.icons.automirrored.filled.ArrowBack
 import androidx.compose.material.icons.automirrored.filled.Login
 import androidx.compose.material.icons.automirrored.filled.Send
 import androidx.compose.material.icons.filled.Add
 import androidx.compose.material.icons.filled.ArrowDropDown
 import androidx.compose.material.icons.filled.Check
+import androidx.compose.material.icons.filled.ChevronRight
 import androidx.compose.material.icons.filled.Close
 import androidx.compose.material.icons.filled.ContentCopy
 import androidx.compose.material.icons.filled.Delete
@@ -53,6 +55,7 @@ import androidx.compose.material.icons.outlined.Badge
 import androidx.compose.material.icons.outlined.ChatBubbleOutline
 import androidx.compose.material.icons.outlined.Image
 import androidx.compose.material.icons.outlined.Link
+import androidx.compose.material.icons.outlined.Lock
 import androidx.compose.material.icons.outlined.People
 import androidx.compose.material.icons.outlined.Tag
 import androidx.compose.material3.AlertDialog
@@ -97,6 +100,9 @@ import androidx.compose.ui.text.font.FontFamily
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.unit.dp
 import app.soli.android.data.Author
+import app.soli.android.data.Channel
+import app.soli.android.data.ChannelOverwrite
+import app.soli.android.data.ChannelPerms
 import app.soli.android.data.Guild
 import app.soli.android.data.Member
 import app.soli.android.data.Role
@@ -113,7 +119,9 @@ fun ChatScreen(state: UiState, vm: AppViewModel) {
     var showCreateChannel by remember { mutableStateOf(false) }
     var showMembers by remember { mutableStateOf(false) }
     var showRoles by remember { mutableStateOf(false) }
+    var showPermissions by remember { mutableStateOf(false) }
     var managingMember by remember { mutableStateOf<Member?>(null) }
+    val isOwner = guild != null && guild.ownerId == state.user?.id
 
     Column(Modifier.fillMaxSize()) {
         // Barra superior: seletor de servidor + ações
@@ -177,7 +185,7 @@ fun ChatScreen(state: UiState, vm: AppViewModel) {
                     }) {
                         Icon(Icons.Outlined.People, contentDescription = "Membros")
                     }
-                    if (guild.ownerId == state.user?.id) {
+                    if (isOwner) {
                         IconButton(onClick = { showRoles = true }) {
                             Icon(Icons.Outlined.Badge, contentDescription = "Cargos")
                         }
@@ -217,11 +225,25 @@ fun ChatScreen(state: UiState, vm: AppViewModel) {
                                         .clip(CircleShape)
                                         .background(MaterialTheme.colorScheme.primary),
                                 )
+                            } else if (ch.isPrivate()) {
+                                Icon(Icons.Outlined.Lock, "Canal privado", Modifier.size(16.dp))
                             } else {
                                 Icon(Icons.Outlined.Tag, null, Modifier.size(16.dp))
                             }
                         },
                     )
+                }
+                if (isOwner && channel != null) {
+                    item(key = "channel-permissions") {
+                        FilterChip(
+                            selected = false,
+                            onClick = { showPermissions = true },
+                            label = { Text("Permissões") },
+                            leadingIcon = {
+                                Icon(Icons.Outlined.Lock, null, Modifier.size(16.dp))
+                            },
+                        )
+                    }
                 }
             }
 
@@ -240,12 +262,19 @@ fun ChatScreen(state: UiState, vm: AppViewModel) {
             } else {
                 MessageList(state, vm, Modifier.weight(1f))
                 TypingIndicator(state.typingUsers)
-                MessageInput(
-                    resetKey = state.selectedChannelId,
-                    placeholder = "Mensagem em #${channel.name}",
-                    onSend = { text, img -> vm.sendMessage(text, img) },
-                    onTyping = { vm.sendTyping() },
-                )
+                val canSend = (channel.permissions and ChannelPerms.SEND) != 0
+                val canAttach = (channel.permissions and ChannelPerms.ATTACH) != 0
+                if (canSend) {
+                    MessageInput(
+                        resetKey = state.selectedChannelId,
+                        placeholder = "Mensagem em #${channel.name}",
+                        onSend = { text, img -> vm.sendMessage(text, img) },
+                        onTyping = { vm.sendTyping() },
+                        canAttach = canAttach,
+                    )
+                } else {
+                    NoSendBar(channel.name)
+                }
             }
         }
     }
@@ -309,8 +338,18 @@ fun ChatScreen(state: UiState, vm: AppViewModel) {
         RolesDialog(
             guild = guild,
             onDismiss = { showRoles = false },
-            onCreate = { name, color -> vm.createRole(name, color) },
+            onCreate = { name, color, manage -> vm.createRole(name, color, manage) },
             onDelete = { vm.deleteRole(it) },
+            onToggleManage = { roleId, value -> vm.setRoleManageMessages(roleId, value) },
+        )
+    }
+    if (showPermissions && guild != null && channel != null) {
+        ChannelPermissionsDialog(
+            guild = guild,
+            channel = channel,
+            saving = state.savingPermissions,
+            onSave = { targetId, allow, deny -> vm.setChannelOverwrite(channel.id, targetId, allow, deny) },
+            onDismiss = { showPermissions = false },
         )
     }
     state.inviteCode?.let { code ->
@@ -406,7 +445,9 @@ private fun MessageList(state: UiState, vm: AppViewModel, modifier: Modifier = M
                             baseUrl = state.baseUrl,
                             isMine = msg.author.id == state.user?.id,
                             canDelete = !msg.author.isBot &&
-                                (msg.author.id == state.user?.id || guild?.ownerId == state.user?.id),
+                                (msg.author.id == state.user?.id ||
+                                    ((guild?.channels?.firstOrNull { it.id == state.selectedChannelId }?.permissions ?: 0) and
+                                        ChannelPerms.MANAGE) != 0),
                             showHeader = showHeader,
                             pending = msg.pending,
                             failed = msg.failed,
@@ -800,6 +841,7 @@ fun MessageInput(
     placeholder: String,
     onSend: (String, Pair<ByteArray, String>?) -> Unit,
     onTyping: () -> Unit,
+    canAttach: Boolean = true,
 ) {
     val context = LocalContext.current
     var text by rememberSaveable(resetKey) { mutableStateOf("") }
@@ -819,7 +861,7 @@ fun MessageInput(
 
     Surface(color = MaterialTheme.colorScheme.surface, tonalElevation = 3.dp) {
         Column(Modifier.fillMaxWidth()) {
-            pendingImage?.let { img ->
+            if (canAttach) pendingImage?.let { img ->
                 Row(
                     modifier = Modifier
                         .fillMaxWidth()
@@ -862,17 +904,19 @@ fun MessageInput(
                     .padding(horizontal = 6.dp, vertical = 6.dp),
                 verticalAlignment = Alignment.Bottom,
             ) {
-                IconButton(
-                    onClick = {
-                        picker.launch(PickVisualMediaRequest(ActivityResultContracts.PickVisualMedia.ImageOnly))
-                    },
-                    modifier = Modifier.padding(bottom = 2.dp),
-                ) {
-                    Icon(
-                        Icons.Outlined.Image,
-                        contentDescription = "Anexar imagem",
-                        tint = MaterialTheme.colorScheme.onSurfaceVariant,
-                    )
+                if (canAttach) {
+                    IconButton(
+                        onClick = {
+                            picker.launch(PickVisualMediaRequest(ActivityResultContracts.PickVisualMedia.ImageOnly))
+                        },
+                        modifier = Modifier.padding(bottom = 2.dp),
+                    ) {
+                        Icon(
+                            Icons.Outlined.Image,
+                            contentDescription = "Anexar imagem",
+                            tint = MaterialTheme.colorScheme.onSurfaceVariant,
+                        )
+                    }
                 }
                 OutlinedTextField(
                     value = text,
@@ -898,14 +942,14 @@ fun MessageInput(
                 Spacer(Modifier.width(6.dp))
                 FilledIconButton(
                     onClick = {
-                        val img = pendingImage
+                        val img = if (canAttach) pendingImage else null
                         if (text.isNotBlank() || img != null) {
                             onSend(text.trim(), img)
                             text = ""
                             pendingImage = null
                         }
                     },
-                    enabled = text.isNotBlank() || pendingImage != null,
+                    enabled = text.isNotBlank() || (canAttach && pendingImage != null),
                     modifier = Modifier
                         .padding(bottom = 4.dp)
                         .size(44.dp),
@@ -1073,15 +1117,257 @@ private fun MembersDialog(
     )
 }
 
+/** Aviso exibido no lugar do campo de texto quando o canal é somente leitura. */
+@Composable
+private fun NoSendBar(channelName: String) {
+    Surface(color = MaterialTheme.colorScheme.surface, tonalElevation = 3.dp) {
+        Row(
+            modifier = Modifier
+                .fillMaxWidth()
+                .padding(horizontal = 16.dp, vertical = 14.dp),
+            verticalAlignment = Alignment.CenterVertically,
+            horizontalArrangement = Arrangement.spacedBy(10.dp),
+        ) {
+            Icon(
+                Icons.Outlined.Lock,
+                contentDescription = null,
+                tint = MaterialTheme.colorScheme.onSurfaceVariant,
+                modifier = Modifier.size(18.dp),
+            )
+            Text(
+                text = "Você não tem permissão para enviar mensagens em #$channelName.",
+                style = MaterialTheme.typography.bodySmall,
+                color = MaterialTheme.colorScheme.onSurfaceVariant,
+            )
+        }
+    }
+}
+
+/** Indica que o canal está fechado para @todos (só o dono vê as exceções). */
+private fun Channel.isPrivate(): Boolean =
+    overwrites.any {
+        it.targetId == ChannelPerms.EVERYONE && (it.deny and ChannelPerms.VIEW) != 0
+    }
+
+private data class PermInfo(val bit: Int, val label: String, val description: String)
+
+private val PERM_INFOS = listOf(
+    PermInfo(ChannelPerms.VIEW, "Ver canal", "Aparece na lista; sem isso, o canal fica escondido."),
+    PermInfo(ChannelPerms.SEND, "Enviar mensagens", "Pode escrever no canal."),
+    PermInfo(ChannelPerms.ATTACH, "Anexar imagens", "Pode enviar fotos."),
+    PermInfo(ChannelPerms.MANAGE, "Apagar mensagens de outros", "Pode moderar a conversa no canal."),
+)
+
+private fun permLabels(mask: Int): String =
+    PERM_INFOS.filter { (it.bit and mask) != 0 }.joinToString(", ") { it.label }
+
+private fun overwriteSummary(o: ChannelOverwrite?): String {
+    val allow = o?.allow ?: 0
+    val deny = o?.deny ?: 0
+    if (allow == 0 && deny == 0) return "Padrão do servidor"
+    val parts = buildList {
+        if (allow != 0) add("Permite: ${permLabels(allow)}")
+        if (deny != 0) add("Nega: ${permLabels(deny)}")
+    }
+    return parts.joinToString(" • ")
+}
+
+@Composable
+private fun PermissionChoice(label: String, selected: Boolean, enabled: Boolean, onClick: () -> Unit) {
+    val bg = if (selected) MaterialTheme.colorScheme.primary else MaterialTheme.colorScheme.surfaceContainerHighest
+    val fg = if (selected) MaterialTheme.colorScheme.onPrimary else MaterialTheme.colorScheme.onSurfaceVariant
+    Surface(
+        color = bg,
+        contentColor = fg,
+        shape = RoundedCornerShape(50),
+        modifier = Modifier
+            .clip(RoundedCornerShape(50))
+            .clickable(enabled = enabled, onClick = onClick),
+    ) {
+        Text(
+            text = label,
+            style = MaterialTheme.typography.labelSmall,
+            fontWeight = if (selected) FontWeight.SemiBold else FontWeight.Normal,
+            modifier = Modifier.padding(horizontal = 10.dp, vertical = 6.dp),
+        )
+    }
+}
+
+@Composable
+private fun ChannelPermissionsDialog(
+    guild: Guild,
+    channel: Channel,
+    saving: Boolean,
+    onSave: (String, Int, Int) -> Unit,
+    onDismiss: () -> Unit,
+) {
+    var selectedTarget by remember { mutableStateOf<String?>(null) }
+    val validTarget = selectedTarget?.takeIf {
+        it == ChannelPerms.EVERYONE || guild.roles.any { r -> r.id == it }
+    }
+    val targetName = when (validTarget) {
+        null -> null
+        ChannelPerms.EVERYONE -> "@todos"
+        else -> guild.roles.firstOrNull { it.id == validTarget }?.name ?: "?"
+    }
+
+    AlertDialog(
+        onDismissRequest = onDismiss,
+        title = {
+            Column {
+                if (validTarget != null) {
+                    TextButton(
+                        onClick = { selectedTarget = null },
+                        contentPadding = PaddingValues(0.dp),
+                    ) {
+                        Icon(Icons.AutoMirrored.Filled.ArrowBack, null, Modifier.size(16.dp))
+                        Spacer(Modifier.width(4.dp))
+                        Text("Voltar")
+                    }
+                }
+                Text(
+                    text = if (targetName == null) "Permissões de #${channel.name}" else "Permissões • $targetName",
+                    style = MaterialTheme.typography.titleMedium,
+                    fontWeight = FontWeight.Bold,
+                )
+            }
+        },
+        text = {
+            Column(
+                modifier = Modifier
+                    .heightIn(max = 440.dp)
+                    .verticalScroll(rememberScrollState()),
+                verticalArrangement = Arrangement.spacedBy(8.dp),
+            ) {
+                if (validTarget == null) {
+                    Text(
+                        text = "Escolha quem quer ajustar neste canal. O dono do servidor sempre vê tudo. Exceções de cargo valem mais que @todos.",
+                        style = MaterialTheme.typography.bodySmall,
+                        color = MaterialTheme.colorScheme.onSurfaceVariant,
+                    )
+                    val everyoneOw = channel.overwrites.firstOrNull { it.targetId == ChannelPerms.EVERYONE }
+                    TargetRow(
+                        name = "@todos",
+                        summary = overwriteSummary(everyoneOw),
+                        color = MaterialTheme.colorScheme.onSurfaceVariant,
+                        onClick = { selectedTarget = ChannelPerms.EVERYONE },
+                    )
+                    if (guild.roles.isEmpty()) {
+                        Text(
+                            text = "Crie cargos no botão de cargos para dar exceções por cargo.",
+                            style = MaterialTheme.typography.bodySmall,
+                            color = MaterialTheme.colorScheme.onSurfaceVariant,
+                        )
+                    }
+                    guild.roles.forEach { role ->
+                        val ow = channel.overwrites.firstOrNull { it.targetId == role.id }
+                        TargetRow(
+                            name = role.name,
+                            summary = overwriteSummary(ow),
+                            color = parseColor(role.color),
+                            onClick = { selectedTarget = role.id },
+                        )
+                    }
+                } else {
+                    val ow = channel.overwrites.firstOrNull { it.targetId == validTarget }
+                    val allow = ow?.allow ?: 0
+                    val deny = ow?.deny ?: 0
+                    if (saving) {
+                        LinearProgressIndicator(Modifier.fillMaxWidth())
+                    }
+                    PERM_INFOS.forEach { info ->
+                        val state = when {
+                            (allow and info.bit) != 0 -> 1
+                            (deny and info.bit) != 0 -> 2
+                            else -> 0
+                        }
+                        Column(verticalArrangement = Arrangement.spacedBy(4.dp)) {
+                            Text(
+                                text = info.label,
+                                style = MaterialTheme.typography.bodyMedium,
+                                fontWeight = FontWeight.SemiBold,
+                            )
+                            Text(
+                                text = info.description,
+                                style = MaterialTheme.typography.labelSmall,
+                                color = MaterialTheme.colorScheme.onSurfaceVariant,
+                            )
+                            Row(horizontalArrangement = Arrangement.spacedBy(6.dp)) {
+                                PermissionChoice("Padrão", state == 0, !saving) {
+                                    val newAllow = allow and info.bit.inv()
+                                    val newDeny = deny and info.bit.inv()
+                                    onSave(validTarget, newAllow, newDeny)
+                                }
+                                PermissionChoice("Permitir", state == 1, !saving) {
+                                    val newAllow = allow or info.bit
+                                    val newDeny = deny and info.bit.inv()
+                                    onSave(validTarget, newAllow, newDeny)
+                                }
+                                PermissionChoice("Negar", state == 2, !saving) {
+                                    val newAllow = allow and info.bit.inv()
+                                    val newDeny = deny or info.bit
+                                    onSave(validTarget, newAllow, newDeny)
+                                }
+                            }
+                        }
+                        if (info != PERM_INFOS.last()) HorizontalDivider()
+                    }
+                    Text(
+                        text = "Negar na exceção do canal vale mesmo que o cargo tenha a permissão. \"Padrão\" volta ao comportamento normal.",
+                        style = MaterialTheme.typography.labelSmall,
+                        color = MaterialTheme.colorScheme.onSurfaceVariant,
+                    )
+                }
+            }
+        },
+        confirmButton = { TextButton(onClick = onDismiss) { Text("Fechar") } },
+    )
+}
+
+@Composable
+private fun TargetRow(name: String, summary: String, color: Color, onClick: () -> Unit) {
+    Row(
+        modifier = Modifier
+            .fillMaxWidth()
+            .clip(RoundedCornerShape(10.dp))
+            .clickable(onClick = onClick)
+            .padding(vertical = 6.dp, horizontal = 4.dp),
+        verticalAlignment = Alignment.CenterVertically,
+        horizontalArrangement = Arrangement.spacedBy(8.dp),
+    ) {
+        Box(
+            Modifier
+                .size(12.dp)
+                .clip(CircleShape)
+                .background(color),
+        )
+        Column(Modifier.weight(1f)) {
+            Text(name, style = MaterialTheme.typography.bodyMedium, fontWeight = FontWeight.SemiBold)
+            Text(
+                text = summary,
+                style = MaterialTheme.typography.labelSmall,
+                color = MaterialTheme.colorScheme.onSurfaceVariant,
+            )
+        }
+        Icon(
+            Icons.Default.ChevronRight,
+            contentDescription = null,
+            tint = MaterialTheme.colorScheme.onSurfaceVariant,
+        )
+    }
+}
+
 @Composable
 private fun RolesDialog(
     guild: Guild,
     onDismiss: () -> Unit,
-    onCreate: (String, String) -> Unit,
+    onCreate: (String, String, Boolean) -> Unit,
     onDelete: (String) -> Unit,
+    onToggleManage: (String, Boolean) -> Unit,
 ) {
     var name by remember { mutableStateOf("") }
     var color by remember { mutableStateOf(ROLE_COLORS[0]) }
+    var manageMessages by remember { mutableStateOf(false) }
     var deletingRole by remember { mutableStateOf<Role?>(null) }
 
     AlertDialog(
@@ -1113,7 +1399,18 @@ private fun RolesDialog(
                                 .clip(CircleShape)
                                 .background(parseColor(role.color)),
                         )
-                        Text(role.name, Modifier.weight(1f), fontWeight = FontWeight.SemiBold)
+                        Column(Modifier.weight(1f)) {
+                            Text(role.name, fontWeight = FontWeight.SemiBold)
+                            Text(
+                                text = if (role.manageMessages) "Pode apagar mensagens de outros" else "Sem permissões extras",
+                                style = MaterialTheme.typography.labelSmall,
+                                color = MaterialTheme.colorScheme.onSurfaceVariant,
+                            )
+                        }
+                        Checkbox(
+                            checked = role.manageMessages,
+                            onCheckedChange = { onToggleManage(role.id, it) },
+                        )
                         IconButton(onClick = { deletingRole = role }) {
                             Icon(
                                 Icons.Default.Delete,
@@ -1145,11 +1442,22 @@ private fun RolesDialog(
                         )
                     }
                 }
+                Row(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .clip(RoundedCornerShape(8.dp))
+                        .clickable { manageMessages = !manageMessages },
+                    verticalAlignment = Alignment.CenterVertically,
+                ) {
+                    Checkbox(checked = manageMessages, onCheckedChange = { manageMessages = it })
+                    Text("Pode apagar mensagens de outros", style = MaterialTheme.typography.bodySmall)
+                }
                 Button(
                     onClick = {
                         if (name.isNotBlank()) {
-                            onCreate(name.trim(), color)
+                            onCreate(name.trim(), color, manageMessages)
                             name = ""
+                            manageMessages = false
                         }
                     },
                     enabled = name.isNotBlank(),

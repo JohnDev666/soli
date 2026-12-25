@@ -59,9 +59,20 @@ CREATE TABLE IF NOT EXISTS roles (
   name TEXT NOT NULL,
   color TEXT NOT NULL DEFAULT '#7C6CFF',
   position INTEGER NOT NULL DEFAULT 0,
+  permissions INTEGER NOT NULL DEFAULT 0,
   created_at INTEGER NOT NULL
 );
 CREATE INDEX IF NOT EXISTS idx_roles_guild ON roles(guild_id, position);
+
+-- Permissões por canal: target_id = 'everyone' ou o id de um cargo.
+-- allow/deny são máscaras de bits (ver permissions.ts).
+CREATE TABLE IF NOT EXISTS channel_overwrites (
+  channel_id TEXT NOT NULL REFERENCES channels(id) ON DELETE CASCADE,
+  target_id TEXT NOT NULL,
+  allow INTEGER NOT NULL DEFAULT 0,
+  deny INTEGER NOT NULL DEFAULT 0,
+  PRIMARY KEY (channel_id, target_id)
+);
 
 CREATE TABLE IF NOT EXISTS member_roles (
   guild_id TEXT NOT NULL REFERENCES guilds(id) ON DELETE CASCADE,
@@ -172,6 +183,7 @@ function ensureColumn(table: string, column: string, definition: string) {
   }
 }
 ensureColumn("users", "is_bot", "INTEGER NOT NULL DEFAULT 0");
+ensureColumn("roles", "permissions", "INTEGER NOT NULL DEFAULT 0");
 
 // Conta oficial do bot (não faz login: o hash é inválido de propósito).
 db.query(

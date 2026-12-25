@@ -2,6 +2,7 @@ import { BOT_ID, db } from "./db";
 import { hub } from "./gateway";
 import { newId, now } from "./auth";
 import { LIMITS, PLUS_PLAN } from "./limits";
+import { channelViewerIds } from "./permissions";
 
 /**
  * Avisos automáticos da conta "Soli Bot".
@@ -27,7 +28,8 @@ export function postBotMessage(guildId: string, content: string): boolean {
     "INSERT INTO messages (id, channel_id, author_id, content, attachment_url, created_at) VALUES (?, ?, ?, ?, NULL, ?)",
   ).run(id, channel.id, BOT_ID, content, t);
 
-  hub.broadcastGuild(guildId, {
+  // Só quem pode ver o canal recebe o aviso (canais privados não vazam).
+  hub.sendToUsers(channelViewerIds(guildId, channel.id), {
     type: "message.create",
     data: {
       id,

@@ -19,6 +19,15 @@ import { hub, websocketHandlers, type WsData } from "./gateway";
 import { buildStaticPixPayload, makeTxid } from "./pix";
 import { LIMITS, limitsFor, ownedGuildCount, roleCount } from "./limits";
 import { notifyPaymentConfirmed, notifyWelcome, runExpiryReminders } from "./bot";
+import {
+  ALL_PERMS,
+  EVERYONE_TARGET,
+  PERM,
+  channelOverwrites,
+  channelViewerIds,
+  effectivePermissions,
+  type OverwriteRow,
+} from "./permissions";
 
 const app = new Hono<AppEnv>();
 app.use(
@@ -26,7 +35,7 @@ app.use(
   cors({
     origin: "*",
     allowHeaders: ["Authorization", "Content-Type"],
-    allowMethods: ["GET", "POST", "PATCH", "DELETE", "OPTIONS"],
+    allowMethods: ["GET", "POST", "PUT", "PATCH", "DELETE", "OPTIONS"],
   }),
 );
 
@@ -108,6 +117,7 @@ interface RoleRow {
   name: string;
   color: string;
   position: number;
+  permissions: number;
   created_at: number;
 }
 interface PlanRow {
@@ -176,21 +186,61 @@ function isMember(guildId: string, userId: string): boolean {
   return !!db.query("SELECT 1 FROM members WHERE guild_id = ? AND user_id = ?").get(guildId, userId);
 }
 
-function channelDto(ch: ChannelRow) {
-  return { id: ch.id, guildId: ch.guild_id, name: ch.name, type: ch.type, position: ch.position };
+function overwriteDto(o: OverwriteRow) {
+  return { targetId: o.target_id, allow: o.allow, deny: o.deny };
 }
 
-function guildChannels(guildId: string) {
+/**
+ * Canal como o usuário pode ver: inclui as permissões efetivas dele e,
+ * só para o dono, a lista de exceções (para editar na tela de permissões).
+ */
+function channelDto(ch: ChannelRow, permissions: number = ALL_PERMS, includeOverwrites = false) {
+  return {
+    id: ch.id,
+    guildId: ch.guild_id,
+    name: ch.name,
+    type: ch.type,
+    position: ch.position,
+    permissions,
+    ...(includeOverwrites ? { overwrites: channelOverwrites(ch.id).map(overwriteDto) } : {}),
+  };
+}
+
+function channelDtoFor(ch: ChannelRow, guild: GuildRow, userId: string) {
+  return channelDto(
+    ch,
+    effectivePermissions(guild.id, ch.id, userId),
+    guild.owner_id === userId,
+  );
+}
+
+/** Canais do servidor que o usuário pode ver, já com as permissões dele. */
+function guildChannelsFor(guild: GuildRow, userId: string) {
+  const isOwner = guild.owner_id === userId;
   return db
     .query<ChannelRow, [string]>(
       "SELECT * FROM channels WHERE guild_id = ? ORDER BY position, created_at",
     )
-    .all(guildId)
-    .map(channelDto);
+    .all(guild.id)
+    .map((ch) => ({ ch, perms: effectivePermissions(guild.id, ch.id, userId) }))
+    .filter((x) => (x.perms & PERM.VIEW) !== 0)
+    .map((x) => channelDto(x.ch, x.perms, isOwner));
+}
+
+/** Envia um evento de canal só para os membros que podem vê-lo. */
+function sendToChannelViewers(guildId: string, channelId: string, event: { type: string; data: unknown }) {
+  hub.sendToUsers(channelViewerIds(guildId, channelId), event);
 }
 
 function roleDto(r: RoleRow) {
-  return { id: r.id, guildId: r.guild_id, name: r.name, color: r.color, position: r.position };
+  return {
+    id: r.id,
+    guildId: r.guild_id,
+    name: r.name,
+    color: r.color,
+    position: r.position,
+    manageMessages: (r.permissions & PERM.MANAGE) !== 0,
+  };
 }
 
 function guildRoles(guildId: string) {
@@ -225,8 +275,8 @@ function guildMembers(guildId: string) {
     }));
 }
 
-function guildDto(g: GuildRow) {
-  return { id: g.id, name: g.name, ownerId: g.owner_id, channels: guildChannels(g.id) };
+function guildDto(g: GuildRow, userId: string) {
+  return { id: g.id, name: g.name, ownerId: g.owner_id, channels: guildChannelsFor(g, userId) };
 }
 
 function messageDto(m: MessageRow) {
@@ -558,7 +608,7 @@ app.get("/guilds", requireAuth, (c) => {
        WHERE m.user_id = ? ORDER BY m.joined_at`,
     )
     .all(user.id);
-  return c.json({ guilds: rows.map(guildDto) });
+  return c.json({ guilds: rows.map((g) => guildDto(g, user.id)) });
 });
 
 app.post("/guilds", requireAuth, async (c) => {
@@ -609,7 +659,7 @@ app.post("/guilds", requireAuth, async (c) => {
   );
 
   const guild = db.query<GuildRow, [string]>("SELECT * FROM guilds WHERE id = ?").get(guildId)!;
-  return c.json({ guild: { ...guildDto(guild), inviteCode: code } }, 201);
+  return c.json({ guild: { ...guildDto(guild, user.id), inviteCode: code } }, 201);
 });
 
 app.get("/guilds/:id", requireAuth, (c) => {
@@ -619,7 +669,7 @@ app.get("/guilds/:id", requireAuth, (c) => {
   if (!isMember(guild.id, user.id)) return c.json({ error: "Você não é membro deste servidor" }, 403);
   return c.json({
     guild: {
-      ...guildDto(guild),
+      ...guildDto(guild, user.id),
       members: guildMembers(guild.id),
       online: hub.onlineUserIds(),
       roles: guildRoles(guild.id),
@@ -653,9 +703,14 @@ app.post("/guilds/:id/channels", requireAuth, async (c) => {
   ).run(id, guild.id, name, count, now());
 
   const channel = db.query<ChannelRow, [string]>("SELECT * FROM channels WHERE id = ?").get(id)!;
-  const dto = channelDto(channel);
-  hub.broadcastGuild(guild.id, { type: "channel.create", data: dto });
-  return c.json({ channel: dto }, 201);
+  // Cada membro recebe o canal com as próprias permissões (só quem pode ver).
+  for (const memberId of channelViewerIds(guild.id, channel.id)) {
+    hub.sendToUser(memberId, {
+      type: "channel.create",
+      data: channelDtoFor(channel, guild, memberId),
+    });
+  }
+  return c.json({ channel: channelDtoFor(channel, guild, user.id) }, 201);
 });
 
 app.post("/guilds/:id/invites", requireAuth, (c) => {
@@ -718,7 +773,7 @@ app.post("/invites/:code/join", requireAuth, (c) => {
       data: { guildId: guild.id, user: publicUser(user) },
     });
   }
-  return c.json({ guild: guildDto(guild) });
+  return c.json({ guild: guildDto(guild, user.id) });
 });
 
 app.post("/guilds/:id/leave", requireAuth, (c) => {
@@ -748,6 +803,7 @@ function ownedGuild(guildId: string, userId: string) {
 const roleSchema = z.object({
   name: z.string().trim().min(1, "Informe o nome do cargo").max(30, "Nome do cargo: até 30 caracteres"),
   color: z.string().regex(/^#[0-9A-Fa-f]{6}$/, "Cor inválida (use #RRGGBB)").optional(),
+  manageMessages: z.boolean().optional(),
 });
 
 app.post("/guilds/:id/roles", requireAuth, async (c) => {
@@ -772,18 +828,45 @@ app.post("/guilds/:id/roles", requireAuth, async (c) => {
   }
 
   const id = newId();
-  db.query("INSERT INTO roles (id, guild_id, name, color, position, created_at) VALUES (?, ?, ?, ?, ?, ?)").run(
+  db.query(
+    "INSERT INTO roles (id, guild_id, name, color, position, permissions, created_at) VALUES (?, ?, ?, ?, ?, ?, ?)",
+  ).run(
     id,
     access.guild.id,
     parsed.data.name,
     (parsed.data.color ?? "#7C6CFF").toUpperCase(),
     count,
+    parsed.data.manageMessages ? PERM.MANAGE : 0,
     now(),
   );
   const role = db.query<RoleRow, [string]>("SELECT * FROM roles WHERE id = ?").get(id)!;
   const dto = roleDto(role);
   hub.broadcastGuild(access.guild.id, { type: "role.create", data: dto });
   return c.json({ role: dto, roleLimit: limits.maxRolesPerGuild }, 201);
+});
+
+const roleUpdateSchema = z.object({
+  manageMessages: z.boolean({ message: "Informe manageMessages (true ou false)" }),
+});
+
+/** Liga/desliga permissões gerais do cargo (por enquanto: apagar mensagens de outros). */
+app.patch("/roles/:id", requireAuth, async (c) => {
+  const user = c.get("user");
+  const role = db.query<RoleRow, [string]>("SELECT * FROM roles WHERE id = ?").get(c.req.param("id"));
+  if (!role) return c.json({ error: "Cargo não encontrado" }, 404);
+  const access = ownedGuild(role.guild_id, user.id);
+  if ("error" in access) return c.json({ error: access.error }, access.status);
+
+  const parsed = roleUpdateSchema.safeParse(await c.req.json().catch(() => null));
+  if (!parsed.success) return c.json({ error: firstIssue(parsed.error) }, 400);
+
+  const permissions = parsed.data.manageMessages
+    ? role.permissions | PERM.MANAGE
+    : role.permissions & ~PERM.MANAGE;
+  db.query("UPDATE roles SET permissions = ? WHERE id = ?").run(permissions, role.id);
+  const updated = db.query<RoleRow, [string]>("SELECT * FROM roles WHERE id = ?").get(role.id)!;
+  hub.broadcastGuild(role.guild_id, { type: "guild.refresh", data: { guildId: role.guild_id } });
+  return c.json({ role: roleDto(updated) });
 });
 
 app.delete("/roles/:id", requireAuth, (c) => {
@@ -793,6 +876,7 @@ app.delete("/roles/:id", requireAuth, (c) => {
   const access = ownedGuild(role.guild_id, user.id);
   if ("error" in access) return c.json({ error: access.error }, access.status);
 
+  db.query("DELETE FROM channel_overwrites WHERE target_id = ?").run(role.id);
   db.query("DELETE FROM roles WHERE id = ?").run(role.id);
   hub.broadcastGuild(role.guild_id, {
     type: "role.delete",
@@ -846,13 +930,32 @@ app.delete("/guilds/:id/members/:userId/roles/:roleId", requireAuth, (c) => {
 // Mensagens
 // ---------------------------------------------------------------------------
 
-function channelAccess(channelId: string, userId: string) {
+/**
+ * Confere se o usuário é membro, pode VER o canal e tem as permissões extras pedidas.
+ * Sempre exige VER; `required` é a máscara do que a ação precisa além de VER.
+ */
+function channelAccess(channelId: string, userId: string, required: number = 0) {
   const channel = db.query<ChannelRow, [string]>("SELECT * FROM channels WHERE id = ?").get(channelId);
   if (!channel) return { error: "Canal não encontrado", status: 404 as const };
   if (!isMember(channel.guild_id, userId)) {
     return { error: "Você não é membro deste servidor", status: 403 as const };
   }
-  return { channel };
+  const perms = effectivePermissions(channel.guild_id, channel.id, userId);
+  if ((perms & PERM.VIEW) === 0) {
+    return { error: "Você não tem permissão para ver este canal", status: 403 as const };
+  }
+  if ((perms & required) !== required) {
+    const message =
+      (required & PERM.SEND) !== 0
+        ? "Você não tem permissão para enviar mensagens neste canal"
+        : (required & PERM.ATTACH) !== 0
+          ? "Você não tem permissão para enviar imagens neste canal"
+          : (required & PERM.MANAGE) !== 0
+            ? "Você não tem permissão para apagar mensagens de outros neste canal"
+            : "Você não tem permissão para fazer isso neste canal";
+    return { error: message, status: 403 as const };
+  }
+  return { channel, perms };
 }
 
 app.get("/channels/:id/messages", requireAuth, (c) => {
@@ -897,11 +1000,14 @@ const messageSchema = z
 
 app.post("/channels/:id/messages", requireAuth, async (c) => {
   const user = c.get("user");
-  const access = channelAccess(c.req.param("id"), user.id);
+  const access = channelAccess(c.req.param("id"), user.id, PERM.SEND);
   if ("error" in access) return c.json({ error: access.error }, access.status);
 
   const parsed = messageSchema.safeParse(await c.req.json().catch(() => null));
   if (!parsed.success) return c.json({ error: firstIssue(parsed.error) }, 400);
+  if (parsed.data.attachmentUrl && (access.perms & PERM.ATTACH) === 0) {
+    return c.json({ error: "Você não tem permissão para enviar imagens neste canal" }, 403);
+  }
 
   const id = newId();
   db.query(
@@ -916,7 +1022,10 @@ app.post("/channels/:id/messages", requireAuth, async (c) => {
   );
 
   const dto = messageDto(getMessage(id)!);
-  hub.broadcastGuild(access.channel.guild_id, { type: "message.create", data: dto });
+  sendToChannelViewers(access.channel.guild_id, access.channel.id, {
+    type: "message.create",
+    data: dto,
+  });
   return c.json({ message: dto }, 201);
 });
 
@@ -930,16 +1039,78 @@ app.delete("/messages/:id", requireAuth, (c) => {
 
   const channel = db.query<ChannelRow, [string]>("SELECT * FROM channels WHERE id = ?").get(msg.channel_id)!;
   const guild = db.query<GuildRow, [string]>("SELECT * FROM guilds WHERE id = ?").get(channel.guild_id)!;
-  if (msg.author_id !== user.id && guild.owner_id !== user.id) {
+  const perms = effectivePermissions(guild.id, channel.id, user.id);
+  if ((perms & PERM.VIEW) === 0) {
+    return c.json({ error: "Você não tem permissão para ver este canal" }, 403);
+  }
+  // Pode apagar: quem escreveu, o dono do servidor ou um cargo com "apagar mensagens de outros".
+  if (msg.author_id !== user.id && (perms & PERM.MANAGE) === 0) {
     return c.json({ error: "Sem permissão para apagar esta mensagem" }, 403);
   }
 
   db.query("DELETE FROM messages WHERE id = ?").run(msg.id);
-  hub.broadcastGuild(guild.id, {
+  sendToChannelViewers(guild.id, channel.id, {
     type: "message.delete",
     data: { id: msg.id, channelId: msg.channel_id },
   });
   return c.json({ ok: true });
+});
+
+// ---------------------------------------------------------------------------
+// Permissões do canal (exceções por cargo / @todos)
+// ---------------------------------------------------------------------------
+
+const overwriteSchema = z
+  .object({
+    allow: z.number().int().min(0).max(ALL_PERMS),
+    deny: z.number().int().min(0).max(ALL_PERMS),
+  })
+  .refine((v) => (v.allow & v.deny) === 0, {
+    message: "Uma permissão não pode ser permitida e negada ao mesmo tempo",
+  });
+
+/**
+ * Define a exceção de um cargo (ou de "@todos") em um canal.
+ * `allow` e `deny` são máscaras de bits; 0/0 remove a exceção (volta ao padrão).
+ * Só o dono do servidor pode alterar.
+ */
+app.put("/channels/:id/permissions/:targetId", requireAuth, async (c) => {
+  const user = c.get("user");
+  const channel = db.query<ChannelRow, [string]>("SELECT * FROM channels WHERE id = ?").get(c.req.param("id"));
+  if (!channel) return c.json({ error: "Canal não encontrado" }, 404);
+  const guild = db.query<GuildRow, [string]>("SELECT * FROM guilds WHERE id = ?").get(channel.guild_id);
+  if (!guild) return c.json({ error: "Servidor não encontrado" }, 404);
+  if (guild.owner_id !== user.id) {
+    return c.json({ error: "Só o dono pode alterar permissões de canais" }, 403);
+  }
+
+  const targetId = c.req.param("targetId");
+  if (targetId !== EVERYONE_TARGET) {
+    const role = db
+      .query<RoleRow, [string, string]>("SELECT * FROM roles WHERE id = ? AND guild_id = ?")
+      .get(targetId, guild.id);
+    if (!role) return c.json({ error: "Cargo não encontrado neste servidor" }, 404);
+  }
+
+  const parsed = overwriteSchema.safeParse(await c.req.json().catch(() => null));
+  if (!parsed.success) return c.json({ error: firstIssue(parsed.error) }, 400);
+  const { allow, deny } = parsed.data;
+
+  if (allow === 0 && deny === 0) {
+    db.query("DELETE FROM channel_overwrites WHERE channel_id = ? AND target_id = ?").run(
+      channel.id,
+      targetId,
+    );
+  } else {
+    db.query(
+      `INSERT INTO channel_overwrites (channel_id, target_id, allow, deny) VALUES (?, ?, ?, ?)
+       ON CONFLICT(channel_id, target_id) DO UPDATE SET allow = excluded.allow, deny = excluded.deny`,
+    ).run(channel.id, targetId, allow, deny);
+  }
+
+  // Cada membro precisa recalcular o que vê (quem perdeu "ver" deixa de receber o canal).
+  hub.broadcastGuild(guild.id, { type: "guild.refresh", data: { guildId: guild.id } });
+  return c.json({ channel: channelDto(channel, ALL_PERMS, true) });
 });
 
 // ---------------------------------------------------------------------------
