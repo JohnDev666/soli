@@ -162,3 +162,78 @@ data class ConfirmResponse(
 
 @Serializable
 data class ErrorResponse(val error: String? = null)
+
+// ------------------------------ Amigos e DMs --------------------------------
+
+@Serializable
+data class Friend(
+    val id: String,
+    val username: String,
+    val displayName: String,
+    val since: Long = 0,
+)
+
+@Serializable
+data class FriendRequest(
+    val id: String,
+    val user: User,
+    val createdAt: Long = 0,
+)
+
+@Serializable
+data class FriendsResponse(
+    val friends: List<Friend> = emptyList(),
+    val incoming: List<FriendRequest> = emptyList(),
+    val outgoing: List<FriendRequest> = emptyList(),
+)
+
+@Serializable
+data class FriendshipRef(val id: String, val status: String, val user: User)
+
+@Serializable
+data class FriendRequestResponse(
+    val friendship: FriendshipRef,
+    val autoAccepted: Boolean = false,
+)
+
+@Serializable
+data class UserSearchResult(
+    val id: String,
+    val username: String,
+    val displayName: String,
+    val relation: String = "none",
+)
+
+@Serializable
+data class UserSearchResponse(val users: List<UserSearchResult> = emptyList())
+
+@Serializable
+data class DmMessage(
+    val id: String,
+    val dmId: String,
+    val author: Author,
+    val content: String = "",
+    val attachmentUrl: String? = null,
+    val createdAt: Long,
+    val editedAt: Long? = null,
+)
+
+@Serializable
+data class DmMessagesResponse(val messages: List<DmMessage> = emptyList())
+
+@Serializable
+data class DmMessageResponse(val message: DmMessage)
+
+@Serializable
+data class DmConversation(
+    val id: String,
+    val user: User? = null,
+    val lastMessage: DmMessage? = null,
+    val createdAt: Long = 0,
+)
+
+@Serializable
+data class DmsResponse(val dms: List<DmConversation> = emptyList())
+
+@Serializable
+data class DmResponse(val dm: DmConversation)

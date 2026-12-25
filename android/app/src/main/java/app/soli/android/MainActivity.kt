@@ -10,8 +10,11 @@ import androidx.compose.foundation.layout.padding
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.outlined.AdminPanelSettings
 import androidx.compose.material.icons.outlined.ChatBubbleOutline
+import androidx.compose.material.icons.outlined.People
 import androidx.compose.material.icons.outlined.Person
 import androidx.compose.material.icons.outlined.Storefront
+import androidx.compose.material3.Badge
+import androidx.compose.material3.BadgedBox
 import androidx.compose.material3.CircularProgressIndicator
 import androidx.compose.material3.Icon
 import androidx.compose.material3.MaterialTheme
@@ -37,6 +40,7 @@ import app.soli.android.ui.AdminScreen
 import app.soli.android.ui.AppViewModel
 import app.soli.android.ui.AuthScreen
 import app.soli.android.ui.ChatScreen
+import app.soli.android.ui.FriendsScreen
 import app.soli.android.ui.ProfileScreen
 import app.soli.android.ui.SoliTheme
 import app.soli.android.ui.StoreScreen
@@ -75,15 +79,17 @@ private fun Splash() {
     }
 }
 
-private data class Tab(val key: String, val label: String, val icon: ImageVector)
+private data class Tab(val key: String, val label: String, val icon: ImageVector, val badge: Int = 0)
 
 @Composable
 private fun MainScaffold(state: UiState, vm: AppViewModel) {
     var tab by rememberSaveable { mutableStateOf("chat") }
     val snackbarHostState = remember { SnackbarHostState() }
 
+    val friendsBadge = state.incomingRequests.size + state.dmUnread.values.sum()
     val tabs = buildList {
         add(Tab("chat", "Chat", Icons.Outlined.ChatBubbleOutline))
+        add(Tab("friends", "Amigos", Icons.Outlined.People, friendsBadge))
         add(Tab("store", "Soli+", Icons.Outlined.Storefront))
         if (state.user?.isAdmin == true) add(Tab("admin", "Admin", Icons.Outlined.AdminPanelSettings))
         add(Tab("profile", "Perfil", Icons.Outlined.Person))
@@ -91,6 +97,7 @@ private fun MainScaffold(state: UiState, vm: AppViewModel) {
 
     LaunchedEffect(tab) {
         when (tab) {
+            "friends" -> vm.loadFriends()
             "store" -> vm.loadStore()
             "admin" -> vm.loadAdmin()
         }
@@ -116,7 +123,15 @@ private fun MainScaffold(state: UiState, vm: AppViewModel) {
                     NavigationBarItem(
                         selected = tab == t.key,
                         onClick = { tab = t.key },
-                        icon = { Icon(t.icon, contentDescription = t.label) },
+                        icon = {
+                            if (t.badge > 0) {
+                                BadgedBox(badge = { Badge { Text(t.badge.toString()) } }) {
+                                    Icon(t.icon, contentDescription = t.label)
+                                }
+                            } else {
+                                Icon(t.icon, contentDescription = t.label)
+                            }
+                        },
                         label = { Text(t.label) },
                     )
                 }
@@ -130,6 +145,7 @@ private fun MainScaffold(state: UiState, vm: AppViewModel) {
         ) {
             when (tab) {
                 "chat" -> ChatScreen(state, vm)
+                "friends" -> FriendsScreen(state, vm)
                 "store" -> StoreScreen(state, vm)
                 "admin" -> AdminScreen(state, vm)
                 else -> ProfileScreen(state, vm)

@@ -9,13 +9,18 @@ import app.soli.android.data.Api
 import app.soli.android.data.ApiException
 import app.soli.android.data.Channel
 import app.soli.android.data.DEFAULT_BASE_URL
+import app.soli.android.data.DmConversation
+import app.soli.android.data.DmMessage
 import app.soli.android.data.Entitlement
+import app.soli.android.data.Friend
+import app.soli.android.data.FriendRequest
 import app.soli.android.data.Gateway
 import app.soli.android.data.GatewayEvent
 import app.soli.android.data.Guild
 import app.soli.android.data.Message
 import app.soli.android.data.Payment
 import app.soli.android.data.Plan
+import app.soli.android.data.UserSearchResult
 import app.soli.android.data.SessionStore
 import app.soli.android.data.User
 import kotlinx.coroutines.Job
@@ -46,6 +51,19 @@ data class UiState(
     val hasMoreMessages: Boolean = true,
     val typingUsers: List<String> = emptyList(),
     val unread: Map<String, Int> = emptyMap(),
+    // Amigos e DMs
+    val friends: List<Friend> = emptyList(),
+    val incomingRequests: List<FriendRequest> = emptyList(),
+    val outgoingRequests: List<FriendRequest> = emptyList(),
+    val userSearch: List<UserSearchResult> = emptyList(),
+    val searchLoading: Boolean = false,
+    val dms: List<DmConversation> = emptyList(),
+    val openDmId: String? = null,
+    val dmMessages: List<DmMessage> = emptyList(),
+    val loadingDmMessages: Boolean = false,
+    val hasMoreDmMessages: Boolean = true,
+    val dmTyping: String? = null,
+    val dmUnread: Map<String, Int> = emptyMap(),
     val plans: List<Plan> = emptyList(),
     val myPayments: List<Payment> = emptyList(),
     val adminPayments: List<Payment> = emptyList(),
@@ -63,6 +81,8 @@ class AppViewModel(app: Application) : AndroidViewModel(app) {
     private val gateway = Gateway(api)
     private val json = Json { ignoreUnknownKeys = true }
     private val typingJobs = mutableMapOf<String, Job>()
+    private var dmTypingJob: Job? = null
+    private var searchJob: Job? = null
 
     private val _state = MutableStateFlow(UiState())
     val state: StateFlow<UiState> = _state.asStateFlow()
@@ -164,6 +184,7 @@ class AppViewModel(app: Application) : AndroidViewModel(app) {
             val me = api.me()
             _state.update { it.copy(user = me.user, entitlements = me.entitlements) }
             loadGuilds()
+            runCatching { refreshSocial() }
         } catch (e: Exception) {
             showError(e)
         }
@@ -423,22 +444,23 @@ class AppViewModel(app: Application) : AndroidViewModel(app) {
         if (text.isBlank() && image == null) return
         viewModelScope.launch {
             try {
-                var attachmentUrl: String? = null
-                if (image != null) {
-                    val ext = when (image.second) {
-                        "image/png" -> "png"
-                        "image/gif" -> "gif"
-                        "image/webp" -> "webp"
-                        else -> "jpg"
-                    }
-                    attachmentUrl = api.upload(image.first, image.second, "foto.$ext").url
-                }
+                val attachmentUrl = image?.let { uploadImage(it) }
                 val res = api.sendMessage(channelId, text, attachmentUrl)
                 appendMessage(res.message)
             } catch (e: Exception) {
                 showError(e)
             }
         }
+    }
+
+    private suspend fun uploadImage(image: Pair<ByteArray, String>): String {
+        val ext = when (image.second) {
+            "image/png" -> "png"
+            "image/gif" -> "gif"
+            "image/webp" -> "webp"
+            else -> "jpg"
+        }
+        return api.upload(image.first, image.second, "foto.$ext").url
     }
 
     fun deleteMessage(id: String) {
@@ -464,6 +486,258 @@ class AppViewModel(app: Application) : AndroidViewModel(app) {
                 msg.channelId == s.selectedChannelId -> s.copy(messages = s.messages + msg)
                 else -> s.copy(unread = s.unread + (msg.channelId to ((s.unread[msg.channelId] ?: 0) + 1)))
             }
+        }
+    }
+
+    // ------------------------------ Amigos e DMs ----------------------------
+
+    private suspend fun refreshSocial() {
+        val f = api.friends()
+        val d = api.dms()
+        _state.update { s ->
+            s.copy(
+                friends = f.friends,
+                incomingRequests = f.incoming,
+                outgoingRequests = f.outgoing,
+                dms = d.dms,
+            )
+        }
+    }
+
+    fun loadFriends() {
+        viewModelScope.launch {
+            try {
+                refreshSocial()
+            } catch (e: Exception) {
+                showError(e)
+            }
+        }
+    }
+
+    /** Busca usuários com um pequeno atraso (debounce) para não disparar a cada tecla. */
+    fun searchUsers(query: String) {
+        searchJob?.cancel()
+        val q = query.trim().removePrefix("@")
+        if (q.isEmpty()) {
+            _state.update { it.copy(userSearch = emptyList(), searchLoading = false) }
+            return
+        }
+        searchJob = viewModelScope.launch {
+            _state.update { it.copy(searchLoading = true, userSearch = emptyList()) }
+            delay(250)
+            try {
+                val res = api.searchUsers(q)
+                _state.update { it.copy(userSearch = res.users, searchLoading = false) }
+            } catch (e: Exception) {
+                _state.update { it.copy(searchLoading = false) }
+                showError(e)
+            }
+        }
+    }
+
+    fun sendFriendRequest(username: String) {
+        val name = username.trim().removePrefix("@")
+        if (name.isEmpty()) return
+        viewModelScope.launch {
+            try {
+                val res = api.sendFriendRequest(name)
+                val target = res.friendship.user
+                _state.update { s ->
+                    s.copy(
+                        toast = if (res.autoAccepted) {
+                            "Pedido aceito! Vocês agora são amigos."
+                        } else {
+                            "Pedido enviado para @${target.username}."
+                        },
+                        userSearch = s.userSearch.map {
+                            if (it.id == target.id) {
+                                it.copy(relation = if (res.autoAccepted) "friend" else "outgoing")
+                            } else it
+                        },
+                    )
+                }
+                refreshSocial()
+            } catch (e: Exception) {
+                showError(e)
+            }
+        }
+    }
+
+    fun acceptFriendRequest(id: String) {
+        viewModelScope.launch {
+            try {
+                api.acceptFriendRequest(id)
+                _state.update { it.copy(toast = "Agora vocês são amigos!") }
+                refreshSocial()
+            } catch (e: Exception) {
+                showError(e)
+            }
+        }
+    }
+
+    fun declineFriendRequest(id: String, wasOutgoing: Boolean = false) {
+        viewModelScope.launch {
+            try {
+                api.declineFriendRequest(id)
+                _state.update { it.copy(toast = if (wasOutgoing) "Pedido cancelado." else "Pedido recusado.") }
+                refreshSocial()
+            } catch (e: Exception) {
+                showError(e)
+            }
+        }
+    }
+
+    fun removeFriend(userId: String) {
+        viewModelScope.launch {
+            try {
+                api.removeFriend(userId)
+                _state.update { s ->
+                    s.copy(
+                        friends = s.friends.filterNot { it.id == userId },
+                        toast = "Amizade desfeita.",
+                    )
+                }
+                refreshSocial()
+            } catch (e: Exception) {
+                showError(e)
+            }
+        }
+    }
+
+    /** Abre (ou cria) a conversa direta com um amigo e entra nela. */
+    fun openDmWithUser(userId: String) {
+        viewModelScope.launch {
+            try {
+                val dm = api.openDm(userId).dm
+                _state.update { s ->
+                    s.copy(dms = listOf(dm) + s.dms.filterNot { it.id == dm.id })
+                }
+                openDm(dm.id)
+            } catch (e: Exception) {
+                showError(e)
+            }
+        }
+    }
+
+    fun openDm(dmId: String) {
+        dmTypingJob?.cancel()
+        _state.update {
+            it.copy(
+                openDmId = dmId,
+                dmMessages = emptyList(),
+                hasMoreDmMessages = true,
+                dmTyping = null,
+                dmUnread = it.dmUnread - dmId,
+                loadingDmMessages = true,
+            )
+        }
+        viewModelScope.launch {
+            try {
+                val res = api.dmMessages(dmId, limit = 50)
+                if (_state.value.openDmId == dmId) {
+                    _state.update {
+                        it.copy(
+                            dmMessages = res.messages,
+                            hasMoreDmMessages = res.messages.size >= 50,
+                            loadingDmMessages = false,
+                        )
+                    }
+                }
+            } catch (e: Exception) {
+                _state.update { it.copy(loadingDmMessages = false) }
+                showError(e)
+            }
+        }
+    }
+
+    fun closeDm() {
+        dmTypingJob?.cancel()
+        _state.update { it.copy(openDmId = null, dmMessages = emptyList(), dmTyping = null) }
+    }
+
+    fun loadOlderDmMessages() {
+        val s = _state.value
+        val dmId = s.openDmId ?: return
+        val oldest = s.dmMessages.firstOrNull()?.id ?: return
+        if (s.loadingDmMessages || !s.hasMoreDmMessages) return
+        viewModelScope.launch {
+            _state.update { it.copy(loadingDmMessages = true) }
+            try {
+                val res = api.dmMessages(dmId, before = oldest, limit = 50)
+                _state.update { st ->
+                    if (st.openDmId != dmId) st
+                    else st.copy(
+                        dmMessages = res.messages + st.dmMessages,
+                        hasMoreDmMessages = res.messages.size >= 50,
+                        loadingDmMessages = false,
+                    )
+                }
+            } catch (e: Exception) {
+                _state.update { it.copy(loadingDmMessages = false) }
+                showError(e)
+            }
+        }
+    }
+
+    fun sendDm(dmId: String, text: String, image: Pair<ByteArray, String>?) {
+        if (text.isBlank() && image == null) return
+        viewModelScope.launch {
+            try {
+                val attachmentUrl = image?.let { uploadImage(it) }
+                val res = api.sendDmMessage(dmId, text, attachmentUrl)
+                appendDmMessage(res.message)
+            } catch (e: Exception) {
+                showError(e)
+            }
+        }
+    }
+
+    fun deleteDmMessage(id: String) {
+        viewModelScope.launch {
+            try {
+                api.deleteDmMessage(id)
+                _state.update { s -> s.copy(dmMessages = s.dmMessages.filterNot { it.id == id }) }
+                runCatching { refreshSocial() }
+            } catch (e: Exception) {
+                showError(e)
+            }
+        }
+    }
+
+    fun sendDmTyping(dmId: String) {
+        gateway.sendDmTyping(dmId)
+    }
+
+    private fun withDmMessage(s: UiState, msg: DmMessage): UiState {
+        var changed = false
+        val updated = s.dms.map { d ->
+            if (d.id == msg.dmId) {
+                val cur = d.lastMessage
+                if (cur == null || msg.id > cur.id) {
+                    changed = true
+                    d.copy(lastMessage = msg)
+                } else d
+            } else d
+        }
+        if (!changed) return s
+        val sorted = updated.sortedByDescending { it.lastMessage?.createdAt ?: it.createdAt }
+        return s.copy(dms = sorted)
+    }
+
+    private fun appendDmMessage(msg: DmMessage) {
+        if (_state.value.dms.none { it.id == msg.dmId }) {
+            // Primeira mensagem de uma conversa que ainda não estava na lista.
+            viewModelScope.launch { runCatching { refreshSocial() } }
+        }
+        _state.update { s ->
+            var st = withDmMessage(s, msg)
+            if (st.dmMessages.any { it.id == msg.id }) return@update st
+            st = if (msg.dmId == st.openDmId) {
+                st.copy(dmMessages = st.dmMessages + msg)
+            } else if (msg.author.id != st.user?.id) {
+                st.copy(dmUnread = st.dmUnread + (msg.dmId to ((st.dmUnread[msg.dmId] ?: 0) + 1)))
+            } else st
+            st
         }
     }
 
@@ -626,6 +900,37 @@ class AppViewModel(app: Application) : AndroidViewModel(app) {
                 typingJobs[name] = viewModelScope.launch {
                     delay(4000)
                     _state.update { it.copy(typingUsers = it.typingUsers - name) }
+                }
+            }
+
+            "friends.update" -> {
+                viewModelScope.launch { runCatching { refreshSocial() } }
+            }
+
+            "dm.message.create" -> {
+                runCatching { json.decodeFromJsonElement<DmMessage>(event.data) }
+                    .getOrNull()?.let { appendDmMessage(it) }
+            }
+
+            "dm.message.delete" -> {
+                val obj = event.data as? JsonObject ?: return
+                val id = obj["id"]?.jsonPrimitive?.contentOrNull ?: return
+                _state.update { s -> s.copy(dmMessages = s.dmMessages.filterNot { it.id == id }) }
+                viewModelScope.launch { runCatching { refreshSocial() } }
+            }
+
+            "dm.typing" -> {
+                val obj = event.data as? JsonObject ?: return
+                val dmId = obj["dmId"]?.jsonPrimitive?.contentOrNull ?: return
+                val userId = obj["userId"]?.jsonPrimitive?.contentOrNull ?: return
+                val s = _state.value
+                if (dmId != s.openDmId || userId == s.user?.id) return
+                val name = s.dms.firstOrNull { it.id == dmId }?.user?.displayName ?: "Alguém"
+                _state.update { it.copy(dmTyping = name) }
+                dmTypingJob?.cancel()
+                dmTypingJob = viewModelScope.launch {
+                    delay(4000)
+                    _state.update { if (it.openDmId == dmId) it.copy(dmTyping = null) else it }
                 }
             }
 

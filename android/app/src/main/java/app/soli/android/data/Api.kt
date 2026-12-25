@@ -123,6 +123,48 @@ class Api {
     suspend fun removeRole(guildId: String, userId: String, roleId: String): MemberRolesResponse =
         json.decodeFromString(call("DELETE", "/guilds/$guildId/members/$userId/roles/$roleId"))
 
+    // ---------------------------- Amigos e DMs ------------------------------
+
+    suspend fun friends(): FriendsResponse = get("/friends")
+
+    suspend fun searchUsers(query: String): UserSearchResponse =
+        get("/users/search?q=" + java.net.URLEncoder.encode(query, "UTF-8"))
+
+    suspend fun sendFriendRequest(username: String): FriendRequestResponse =
+        post("/friends/requests", json.encodeToString(UsernameBody(username)))
+
+    suspend fun acceptFriendRequest(id: String) {
+        call("POST", "/friends/requests/$id/accept", "{}")
+    }
+
+    suspend fun declineFriendRequest(id: String) {
+        call("POST", "/friends/requests/$id/decline", "{}")
+    }
+
+    suspend fun removeFriend(userId: String) {
+        call("DELETE", "/friends/$userId")
+    }
+
+    suspend fun dms(): DmsResponse = get("/dms")
+
+    suspend fun openDm(userId: String): DmResponse =
+        post("/dms", json.encodeToString(UserIdBody(userId)))
+
+    suspend fun dmMessages(dmId: String, before: String? = null, limit: Int = 50): DmMessagesResponse {
+        val query = buildString {
+            append("?limit=$limit")
+            if (before != null) append("&before=$before")
+        }
+        return get("/dms/$dmId/messages$query")
+    }
+
+    suspend fun sendDmMessage(dmId: String, content: String, attachmentUrl: String?): DmMessageResponse =
+        post("/dms/$dmId/messages", json.encodeToString(SendMessageBody(content, attachmentUrl)))
+
+    suspend fun deleteDmMessage(id: String) {
+        call("DELETE", "/dm-messages/$id")
+    }
+
     // ---------------------------- Mensagens ---------------------------------
 
     suspend fun messages(channelId: String, before: String? = null, limit: Int = 50): MessagesResponse {
@@ -207,6 +249,12 @@ class Api {
 
     @kotlinx.serialization.Serializable
     private data class SendMessageBody(val content: String, val attachmentUrl: String?)
+
+    @kotlinx.serialization.Serializable
+    private data class UsernameBody(val username: String)
+
+    @kotlinx.serialization.Serializable
+    private data class UserIdBody(val userId: String)
 
     companion object {
         private val JSON_MEDIA = "application/json; charset=utf-8".toMediaType()

@@ -77,6 +77,23 @@ export function websocketHandlers(): WebSocketHandler<WsData> {
         return;
       }
 
+      if (msg?.op === "dm.typing" && typeof msg.dmId === "string") {
+        const dm = db
+          .query<{ user_a: string; user_b: string }, [string]>(
+            "SELECT user_a, user_b FROM dm_channels WHERE id = ?",
+          )
+          .get(msg.dmId);
+        if (!dm) return;
+        const me = ws.data.userId;
+        if (dm.user_a !== me && dm.user_b !== me) return;
+        const other = dm.user_a === me ? dm.user_b : dm.user_a;
+        hub.sendToUser(other, {
+          type: "dm.typing",
+          data: { dmId: msg.dmId, userId: me },
+        });
+        return;
+      }
+
       if (msg?.op === "typing" && typeof msg.channelId === "string") {
         const row = db
           .query<{ guild_id: string }, [string]>("SELECT guild_id FROM channels WHERE id = ?")

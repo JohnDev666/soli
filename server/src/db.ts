@@ -132,6 +132,36 @@ CREATE TABLE IF NOT EXISTS bot_notices (
   key TEXT PRIMARY KEY,
   created_at INTEGER NOT NULL
 );
+
+CREATE TABLE IF NOT EXISTS friendships (
+  id TEXT PRIMARY KEY,
+  requester_id TEXT NOT NULL REFERENCES users(id) ON DELETE CASCADE,
+  addressee_id TEXT NOT NULL REFERENCES users(id) ON DELETE CASCADE,
+  status TEXT NOT NULL DEFAULT 'pending',
+  created_at INTEGER NOT NULL,
+  accepted_at INTEGER,
+  UNIQUE(requester_id, addressee_id)
+);
+CREATE INDEX IF NOT EXISTS idx_friendships_addressee ON friendships(addressee_id, status);
+
+CREATE TABLE IF NOT EXISTS dm_channels (
+  id TEXT PRIMARY KEY,
+  user_a TEXT NOT NULL REFERENCES users(id) ON DELETE CASCADE,
+  user_b TEXT NOT NULL REFERENCES users(id) ON DELETE CASCADE,
+  created_at INTEGER NOT NULL,
+  UNIQUE(user_a, user_b)
+);
+
+CREATE TABLE IF NOT EXISTS dm_messages (
+  id TEXT PRIMARY KEY,
+  dm_id TEXT NOT NULL REFERENCES dm_channels(id) ON DELETE CASCADE,
+  author_id TEXT NOT NULL REFERENCES users(id),
+  content TEXT NOT NULL DEFAULT '',
+  attachment_url TEXT,
+  created_at INTEGER NOT NULL,
+  edited_at INTEGER
+);
+CREATE INDEX IF NOT EXISTS idx_dm_messages_dm ON dm_messages(dm_id, id);
 `);
 
 /** Migrações simples para bancos criados por versões anteriores. */

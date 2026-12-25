@@ -282,6 +282,167 @@ check("mensagem do bot não pode ser apagada", delBot.status === 403);
 const botLogin = await api("POST", "/auth/login", undefined, { login: "bot", password: "!" });
 check("conta do bot não faz login", botLogin.status === 401);
 
+// ---------------- Amizades e DMs ----------------
+const adminSock = openSocket(adminToken);
+await waitFor(adminSock.events, (e) => e.type === "ready");
+
+const search = await api("GET", `/users/search?q=user${suffix}`, adminToken);
+check(
+  "busca encontra usuário comum",
+  search.status === 200 &&
+    search.json.users.some((u: any) => u.id === user.json.user.id && u.relation === "none"),
+  search.json,
+);
+
+const fr = await api("POST", "/friends/requests", adminToken, { username: `@user${suffix}` });
+check("envia pedido de amizade", fr.status === 201 && fr.json.friendship.status === "pending", fr.json);
+const reqId = fr.json.friendship.id as string;
+const dup = await api("POST", "/friends/requests", adminToken, { username: `user${suffix}` });
+check("pedido duplicado bloqueado", dup.status === 409, dup.json);
+const selfReq = await api("POST", "/friends/requests", adminToken, { username: `admin${suffix}` });
+check("não adiciona a si mesmo", selfReq.status === 400);
+const notFoundUser = await api("POST", "/friends/requests", adminToken, { username: "naoexiste999" });
+check("usuário inexistente no pedido", notFoundUser.status === 404);
+const botReq = await api("POST", "/friends/requests", adminToken, { username: "bot" });
+check("não adiciona o Soli Bot", botReq.status === 404);
+
+const userFriends = await api("GET", "/friends", userToken);
+check(
+  "pedido aparece para quem recebeu",
+  userFriends.status === 200 &&
+    userFriends.json.incoming.length === 1 &&
+    userFriends.json.incoming[0].user.id === admin.json.user.id,
+  userFriends.json,
+);
+const adminOutgoing = await api("GET", "/friends", adminToken);
+check("pedido aparece como enviado", adminOutgoing.json.outgoing.length === 1, adminOutgoing.json);
+const searchPending = await api("GET", `/users/search?q=user${suffix}`, adminToken);
+check("busca mostra relação 'outgoing'", searchPending.json.users[0]?.relation === "outgoing", searchPending.json);
+
+const dmBlocked = await api("POST", "/dms", adminToken, { userId: user.json.user.id });
+check(
+  "DM bloqueada antes de aceitar amizade",
+  dmBlocked.status === 403 && /amigos/.test(dmBlocked.json.error ?? ""),
+  dmBlocked.json,
+);
+
+const wrongAccept = await api("POST", `/friends/requests/${reqId}/accept`, adminToken);
+check("remetente não aceita o próprio pedido", wrongAccept.status === 403);
+
+const accept = await api("POST", `/friends/requests/${reqId}/accept`, userToken);
+check("aceita pedido de amizade", accept.status === 200 && accept.json.ok === true, accept.json);
+const evFriends = await waitFor(adminSock.events, (e) => e.type === "friends.update");
+check("remetente recebe friends.update em tempo real", !!evFriends);
+const acceptAgain = await api("POST", `/friends/requests/${reqId}/accept`, userToken);
+check(
+  "aceitar de novo é idempotente",
+  acceptAgain.status === 200 && acceptAgain.json.alreadyFriends === true,
+  acceptAgain.json,
+);
+
+const adminFriends = await api("GET", "/friends", adminToken);
+check(
+  "lista de amigos atualizada",
+  adminFriends.json.friends.length === 1 && adminFriends.json.friends[0].id === user.json.user.id,
+  adminFriends.json,
+);
+const searchFriend = await api("GET", `/users/search?q=user${suffix}`, adminToken);
+check("busca mostra relação 'friend'", searchFriend.json.users[0]?.relation === "friend");
+
+// Pedido recíproco: quem já tinha recebido um pedido aceita automaticamente ao pedir de volta.
+const autoReq1 = await api("POST", "/friends/requests", freeToken, { username: `admin${suffix}` });
+check("free envia pedido ao admin", autoReq1.status === 201, autoReq1.json);
+const autoReq2 = await api("POST", "/friends/requests", adminToken, { username: `free${suffix}` });
+check(
+  "pedido recíproco aceita automaticamente",
+  autoReq2.status === 200 && autoReq2.json.autoAccepted === true && autoReq2.json.friendship.status === "accepted",
+  autoReq2.json,
+);
+
+// Cancelar um pedido enviado (recusar do lado de quem recebe usa a mesma rota).
+const autoReq3 = await api("POST", "/friends/requests", freeToken, { username: `user${suffix}` });
+check("free envia pedido ao user", autoReq3.status === 201, autoReq3.json);
+const cancelReq = await api("POST", `/friends/requests/${autoReq3.json.friendship.id}/decline`, freeToken);
+check("remetente cancela pedido enviado", cancelReq.status === 200, cancelReq.json);
+const afterCancel = await api("GET", "/friends", userToken);
+check("pedido cancelado some da lista", afterCancel.json.incoming.length === 0, afterCancel.json);
+
+// Conversa direta
+const dm = await api("POST", "/dms", adminToken, { userId: user.json.user.id });
+check(
+  "abre conversa direta com amigo",
+  (dm.status === 200 || dm.status === 201) && !!dm.json.dm.id && dm.json.dm.user.id === user.json.user.id,
+  dm.json,
+);
+const dmId = dm.json.dm.id as string;
+const dmSame = await api("POST", "/dms", userToken, { userId: admin.json.user.id });
+check("mesma conversa para os dois", dmSame.json.dm.id === dmId, dmSame.json);
+
+const dmSent = await api("POST", `/dms/${dmId}/messages`, adminToken, { content: "oi no privado" });
+check("envia mensagem direta", dmSent.status === 201 && dmSent.json.message.dmId === dmId, dmSent.json);
+const dmEvUser = await waitFor(
+  sock.events,
+  (e) => e.type === "dm.message.create" && e.data.id === dmSent.json.message.id,
+);
+check("outro usuário recebe DM em tempo real", !!dmEvUser && dmEvUser.data.content === "oi no privado", dmEvUser);
+const dmEvAdmin = await waitFor(
+  adminSock.events,
+  (e) => e.type === "dm.message.create" && e.data.id === dmSent.json.message.id,
+);
+check("remetente também recebe o evento da DM", !!dmEvAdmin);
+
+const dmHist = await api("GET", `/dms/${dmId}/messages`, userToken);
+check(
+  "histórico da DM",
+  dmHist.status === 200 && dmHist.json.messages.length === 1 && dmHist.json.messages[0].content === "oi no privado",
+  dmHist.json,
+);
+const dmFreeRead = await api("GET", `/dms/${dmId}/messages`, freeToken);
+check("estranho não lê a DM", dmFreeRead.status === 403);
+const dmFreeSend = await api("POST", `/dms/${dmId}/messages`, freeToken, { content: "intruso" });
+check("estranho não escreve na DM", dmFreeSend.status === 403);
+
+sock.ws.send(JSON.stringify({ op: "dm.typing", dmId }));
+const dmTyping = await waitFor(adminSock.events, (e) => e.type === "dm.typing" && e.data.dmId === dmId);
+check("dm.typing chega ao outro participante", !!dmTyping && dmTyping.data.userId === user.json.user.id, dmTyping);
+
+const dmList = await api("GET", "/dms", userToken);
+check(
+  "lista de DMs traz última mensagem",
+  dmList.status === 200 &&
+    dmList.json.dms.some(
+      (d: any) => d.id === dmId && d.lastMessage?.content === "oi no privado" && d.user.id === admin.json.user.id,
+    ),
+  dmList.json,
+);
+
+const dmDelWrong = await api("DELETE", `/dm-messages/${dmSent.json.message.id}`, userToken);
+check("outro participante não apaga DM alheia", dmDelWrong.status === 403);
+sock.events.length = 0;
+const dmDel = await api("DELETE", `/dm-messages/${dmSent.json.message.id}`, adminToken);
+check("autor apaga a própria DM", dmDel.status === 200, dmDel.json);
+const dmDelEv = await waitFor(sock.events, (e) => e.type === "dm.message.delete" && e.data.id === dmSent.json.message.id);
+check("dm.message.delete chega em tempo real", !!dmDelEv);
+const dmHist2 = await api("GET", `/dms/${dmId}/messages`, adminToken);
+check("DM apagada some do histórico", dmHist2.json.messages.length === 0, dmHist2.json);
+const dmList2 = await api("GET", "/dms", adminToken);
+check(
+  "conversa continua na lista sem última mensagem",
+  dmList2.json.dms.some((d: any) => d.id === dmId && d.lastMessage === null),
+  dmList2.json,
+);
+
+// Desfazer amizade encerra o envio de novas mensagens naquela conversa.
+const unfriend = await api("DELETE", `/friends/${user.json.user.id}`, adminToken);
+check("desfaz amizade", unfriend.status === 200, unfriend.json);
+const dmAfterUnfriend = await api("POST", `/dms/${dmId}/messages`, adminToken, { content: "ainda posso?" });
+check("sem amizade não envia nova DM", dmAfterUnfriend.status === 403, dmAfterUnfriend.json);
+const dmReopen = await api("POST", "/dms", adminToken, { userId: user.json.user.id });
+check("sem amizade não reabre conversa", dmReopen.status === 403, dmReopen.json);
+const adminFriendsAfter = await api("GET", "/friends", adminToken);
+check("amigo removido da lista", adminFriendsAfter.json.friends.every((f: any) => f.id !== user.json.user.id));
+
+adminSock.ws.close();
 sock.ws.close();
 serverProc?.kill();
 if (tempDir) rmSync(tempDir, { recursive: true, force: true });

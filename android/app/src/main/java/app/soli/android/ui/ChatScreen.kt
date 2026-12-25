@@ -72,9 +72,9 @@ import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.text.font.FontFamily
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.unit.dp
+import app.soli.android.data.Author
 import app.soli.android.data.Guild
 import app.soli.android.data.Member
-import app.soli.android.data.Message
 import coil.compose.AsyncImage
 
 @Composable
@@ -190,8 +190,13 @@ fun ChatScreen(state: UiState, vm: AppViewModel) {
                 }
             } else {
                 MessageList(state, vm, Modifier.weight(1f))
-                TypingIndicator(state)
-                MessageInput(state, vm, channel.name)
+                TypingIndicator(state.typingUsers)
+                MessageInput(
+                    resetKey = state.selectedChannelId,
+                    placeholder = "Mensagem em #${channel.name}",
+                    onSend = { text, img -> vm.sendMessage(text, img) },
+                    onTyping = { vm.sendTyping() },
+                )
             }
         }
     }
@@ -329,7 +334,10 @@ private fun MessageList(state: UiState, vm: AppViewModel, modifier: Modifier = M
         }
         items(state.messages, key = { it.id }) { msg ->
             MessageRow(
-                msg = msg,
+                author = msg.author,
+                content = msg.content,
+                attachmentUrl = msg.attachmentUrl,
+                createdAt = msg.createdAt,
                 baseUrl = state.baseUrl,
                 isMine = msg.author.id == state.user?.id,
                 canDelete = !msg.author.isBot &&
@@ -341,8 +349,11 @@ private fun MessageList(state: UiState, vm: AppViewModel, modifier: Modifier = M
 }
 
 @Composable
-private fun MessageRow(
-    msg: Message,
+fun MessageRow(
+    author: Author,
+    content: String,
+    attachmentUrl: String?,
+    createdAt: Long,
     baseUrl: String,
     isMine: Boolean,
     canDelete: Boolean,
@@ -363,13 +374,13 @@ private fun MessageRow(
                 horizontalArrangement = Arrangement.spacedBy(6.dp),
             ) {
                 Text(
-                    text = msg.author.displayName,
+                    text = author.displayName,
                     style = MaterialTheme.typography.labelMedium,
-                    color = if (msg.author.isBot) MaterialTheme.colorScheme.secondary
-                    else authorColor(msg.author.id),
+                    color = if (author.isBot) MaterialTheme.colorScheme.secondary
+                    else authorColor(author.id),
                     fontWeight = FontWeight.SemiBold,
                 )
-                if (msg.author.isBot) {
+                if (author.isBot) {
                     Surface(
                         color = MaterialTheme.colorScheme.secondary.copy(alpha = 0.18f),
                         shape = RoundedCornerShape(4.dp),
@@ -384,7 +395,7 @@ private fun MessageRow(
                     }
                 }
                 Text(
-                    text = formatTime(msg.createdAt),
+                    text = formatTime(createdAt),
                     style = MaterialTheme.typography.labelSmall,
                     color = MaterialTheme.colorScheme.onSurfaceVariant,
                 )
@@ -395,9 +406,9 @@ private fun MessageRow(
                 else MaterialTheme.colorScheme.surfaceVariant,
             ) {
                 Column(Modifier.padding(horizontal = 12.dp, vertical = 8.dp)) {
-                    if (msg.attachmentUrl != null) {
+                    if (attachmentUrl != null) {
                         AsyncImage(
-                            model = baseUrl + msg.attachmentUrl,
+                            model = baseUrl + attachmentUrl,
                             contentDescription = "Imagem enviada",
                             contentScale = ContentScale.Crop,
                             modifier = Modifier
@@ -406,11 +417,11 @@ private fun MessageRow(
                                 .clip(RoundedCornerShape(10.dp)),
                         )
                     }
-                    if (msg.content.isNotBlank()) {
+                    if (content.isNotBlank()) {
                         Text(
-                            text = msg.content,
+                            text = content,
                             color = MaterialTheme.colorScheme.onSurface,
-                            modifier = if (msg.attachmentUrl != null) Modifier.padding(top = 6.dp) else Modifier,
+                            modifier = if (attachmentUrl != null) Modifier.padding(top = 6.dp) else Modifier,
                         )
                     }
                 }
@@ -448,11 +459,11 @@ private fun MessageRow(
 }
 
 @Composable
-private fun TypingIndicator(state: UiState) {
-    if (state.typingUsers.isEmpty()) return
-    val text = when (state.typingUsers.size) {
-        1 -> "${state.typingUsers[0]} está digitando…"
-        2 -> "${state.typingUsers[0]} e ${state.typingUsers[1]} estão digitando…"
+fun TypingIndicator(names: List<String>) {
+    if (names.isEmpty()) return
+    val text = when (names.size) {
+        1 -> "${names[0]} está digitando…"
+        2 -> "${names[0]} e ${names[1]} estão digitando…"
         else -> "Várias pessoas estão digitando…"
     }
     Text(
@@ -464,9 +475,14 @@ private fun TypingIndicator(state: UiState) {
 }
 
 @Composable
-private fun MessageInput(state: UiState, vm: AppViewModel, channelName: String) {
+fun MessageInput(
+    resetKey: Any?,
+    placeholder: String,
+    onSend: (String, Pair<ByteArray, String>?) -> Unit,
+    onTyping: () -> Unit,
+) {
     val context = LocalContext.current
-    var text by rememberSaveable(state.selectedChannelId) { mutableStateOf("") }
+    var text by rememberSaveable(resetKey) { mutableStateOf("") }
     var pendingImage by remember { mutableStateOf<Pair<ByteArray, String>?>(null) }
     var lastTyping by remember { mutableStateOf(0L) }
 
@@ -520,11 +536,11 @@ private fun MessageInput(state: UiState, vm: AppViewModel, channelName: String) 
                     val now = System.currentTimeMillis()
                     if (now - lastTyping > 2500) {
                         lastTyping = now
-                        vm.sendTyping()
+                        onTyping()
                     }
                 },
                 modifier = Modifier.weight(1f),
-                placeholder = { Text("Mensagem em #$channelName") },
+                placeholder = { Text(placeholder) },
                 maxLines = 4,
                 shape = RoundedCornerShape(22.dp),
             )
@@ -532,7 +548,7 @@ private fun MessageInput(state: UiState, vm: AppViewModel, channelName: String) 
                 onClick = {
                     val img = pendingImage
                     if (text.isNotBlank() || img != null) {
-                        vm.sendMessage(text.trim(), img)
+                        onSend(text.trim(), img)
                         text = ""
                         pendingImage = null
                     }

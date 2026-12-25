@@ -86,6 +86,10 @@ class Gateway(private val api: Api) {
         ws?.send("""{"op":"typing","channelId":"$channelId"}""")
     }
 
+    fun sendDmTyping(dmId: String) {
+        ws?.send("""{"op":"dm.typing","dmId":"$dmId"}""")
+    }
+
     fun disconnect() {
         closed = true
         ws?.close(1000, "logout")

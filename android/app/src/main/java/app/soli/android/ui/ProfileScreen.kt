@@ -134,7 +134,7 @@ fun ProfileScreen(state: UiState, vm: AppViewModel) {
             Text("Sair da conta")
         }
         Text(
-            text = "Soli 0.2.0 — app nativo Android • servidor local",
+            text = "Soli 0.3.0 — app nativo Android • servidor local",
             style = MaterialTheme.typography.labelSmall,
             color = MaterialTheme.colorScheme.onSurfaceVariant,
             modifier = Modifier.padding(top = 8.dp),

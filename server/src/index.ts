@@ -102,6 +102,32 @@ interface EntitlementRow {
   ends_at: number;
   payment_id: string;
 }
+interface FriendshipRow {
+  id: string;
+  requester_id: string;
+  addressee_id: string;
+  status: string;
+  created_at: number;
+  accepted_at: number | null;
+}
+interface DmChannelRow {
+  id: string;
+  user_a: string;
+  user_b: string;
+  created_at: number;
+}
+interface DmMessageRow {
+  id: string;
+  dm_id: string;
+  author_id: string;
+  content: string;
+  attachment_url: string | null;
+  created_at: number;
+  edited_at: number | null;
+  author_username: string;
+  author_display_name: string;
+  author_is_bot: number;
+}
 
 function firstIssue(err: z.ZodError): string {
   const issues = (err as any).issues ?? (err as any).errors ?? [];
@@ -192,6 +218,102 @@ function getMessage(id: string): MessageRow | null {
       )
       .get(id) ?? null
   );
+}
+
+// ------------------------- Amizades e DMs: helpers -------------------------
+
+function dmMessageDto(m: DmMessageRow) {
+  return {
+    id: m.id,
+    dmId: m.dm_id,
+    author: {
+      id: m.author_id,
+      username: m.author_username,
+      displayName: m.author_display_name,
+      isBot: !!m.author_is_bot,
+    },
+    content: m.content,
+    attachmentUrl: m.attachment_url,
+    createdAt: m.created_at,
+    editedAt: m.edited_at,
+  };
+}
+
+function getDmMessage(id: string): DmMessageRow | null {
+  return (
+    db
+      .query<DmMessageRow, [string]>(
+        `SELECT m.*, u.username AS author_username, u.display_name AS author_display_name,
+                u.is_bot AS author_is_bot
+         FROM dm_messages m JOIN users u ON u.id = m.author_id WHERE m.id = ?`,
+      )
+      .get(id) ?? null
+  );
+}
+
+function userById(id: string): UserRow | null {
+  return db.query<UserRow, [string]>("SELECT * FROM users WHERE id = ?").get(id) ?? null;
+}
+
+/** Amizade aceita entre dois usuários (em qualquer direção). */
+function areFriends(a: string, b: string): boolean {
+  return !!db
+    .query(
+      `SELECT 1 FROM friendships WHERE status = 'accepted'
+       AND ((requester_id = ? AND addressee_id = ?) OR (requester_id = ? AND addressee_id = ?))`,
+    )
+    .get(a, b, b, a);
+}
+
+function friendshipBetween(a: string, b: string): FriendshipRow | null {
+  return (
+    db
+      .query<FriendshipRow, [string, string, string, string]>(
+        `SELECT * FROM friendships
+         WHERE (requester_id = ? AND addressee_id = ?) OR (requester_id = ? AND addressee_id = ?)`,
+      )
+      .get(a, b, b, a) ?? null
+  );
+}
+
+function relationBetween(me: string, other: string): "friend" | "incoming" | "outgoing" | "none" {
+  const f = friendshipBetween(me, other);
+  if (!f) return "none";
+  if (f.status === "accepted") return "friend";
+  return f.requester_id === me ? "outgoing" : "incoming";
+}
+
+function notifyFriendsChanged(...userIds: string[]) {
+  const event = { type: "friends.update", data: {} };
+  for (const id of new Set(userIds)) hub.sendToUser(id, event);
+}
+
+function dmConversationDto(dm: DmChannelRow, meId: string) {
+  const otherId = dm.user_a === meId ? dm.user_b : dm.user_a;
+  const other = userById(otherId);
+  const last = db
+    .query<DmMessageRow, [string]>(
+      `SELECT m.*, u.username AS author_username, u.display_name AS author_display_name,
+              u.is_bot AS author_is_bot
+       FROM dm_messages m JOIN users u ON u.id = m.author_id
+       WHERE m.dm_id = ? ORDER BY m.id DESC LIMIT 1`,
+    )
+    .get(dm.id);
+  return {
+    id: dm.id,
+    user: other ? publicUser(other) : null,
+    lastMessage: last ? dmMessageDto(last) : null,
+    createdAt: dm.created_at,
+  };
+}
+
+function dmAccess(dmId: string, userId: string) {
+  const dm = db.query<DmChannelRow, [string]>("SELECT * FROM dm_channels WHERE id = ?").get(dmId);
+  if (!dm) return { error: "Conversa não encontrada", status: 404 as const };
+  if (dm.user_a !== userId && dm.user_b !== userId) {
+    return { error: "Sem acesso a esta conversa", status: 403 as const };
+  }
+  return { dm };
 }
 
 function planDto(p: PlanRow) {
@@ -742,6 +864,299 @@ app.delete("/messages/:id", requireAuth, (c) => {
   hub.broadcastGuild(guild.id, {
     type: "message.delete",
     data: { id: msg.id, channelId: msg.channel_id },
+  });
+  return c.json({ ok: true });
+});
+
+// ---------------------------------------------------------------------------
+// Amizades
+// ---------------------------------------------------------------------------
+
+/** Busca usuários pelo @username ou nome (para adicionar amigos). */
+app.get("/users/search", requireAuth, (c) => {
+  const me = c.get("user");
+  const q = (c.req.query("q") ?? "").trim().replace(/^@/, "").slice(0, 40);
+  if (q.length < 1) return c.json({ users: [] });
+  const like = `%${q.replace(/[%_]/g, "")}%`;
+  const rows = db
+    .query<UserRow, [string, string, string]>(
+      `SELECT * FROM users
+       WHERE id != ? AND is_bot = 0 AND (username LIKE ? COLLATE NOCASE OR display_name LIKE ? COLLATE NOCASE)
+       ORDER BY username LIMIT 12`,
+    )
+    .all(me.id, like, like);
+  return c.json({
+    users: rows.map((u) => ({ ...publicUser(u), relation: relationBetween(me.id, u.id) })),
+  });
+});
+
+/** Lista amigos, pedidos recebidos e pedidos enviados. */
+app.get("/friends", requireAuth, (c) => {
+  const me = c.get("user");
+  const friends = db
+    .query<UserRow & { since: number }, [string, string, string]>(
+      `SELECT u.*, f.accepted_at AS since
+       FROM friendships f
+       JOIN users u ON u.id = CASE WHEN f.requester_id = ? THEN f.addressee_id ELSE f.requester_id END
+       WHERE f.status = 'accepted' AND (f.requester_id = ? OR f.addressee_id = ?)
+       ORDER BY u.display_name COLLATE NOCASE, u.username`,
+    )
+    .all(me.id, me.id, me.id)
+    .map((u) => ({ ...publicUser(u), since: u.since ?? 0 }));
+
+  const incoming = db
+    .query<UserRow & { request_id: string; request_created_at: number }, [string]>(
+      `SELECT u.*, f.id AS request_id, f.created_at AS request_created_at
+       FROM friendships f JOIN users u ON u.id = f.requester_id
+       WHERE f.addressee_id = ? AND f.status = 'pending'
+       ORDER BY f.created_at DESC`,
+    )
+    .all(me.id)
+    .map((r) => ({ id: r.request_id, user: publicUser(r), createdAt: r.request_created_at }));
+
+  const outgoing = db
+    .query<UserRow & { request_id: string; request_created_at: number }, [string]>(
+      `SELECT u.*, f.id AS request_id, f.created_at AS request_created_at
+       FROM friendships f JOIN users u ON u.id = f.addressee_id
+       WHERE f.requester_id = ? AND f.status = 'pending'
+       ORDER BY f.created_at DESC`,
+    )
+    .all(me.id)
+    .map((r) => ({ id: r.request_id, user: publicUser(r), createdAt: r.request_created_at }));
+
+  return c.json({ friends, incoming, outgoing });
+});
+
+/** Envia um pedido de amizade pelo @username. Se a pessoa já te pediu, aceita na hora. */
+app.post("/friends/requests", requireAuth, async (c) => {
+  const me = c.get("user");
+  const body = await c.req.json().catch(() => null);
+  const username =
+    typeof body?.username === "string" ? body.username.trim().replace(/^@/, "").toLowerCase() : "";
+  if (!username) return c.json({ error: "Informe o nome de usuário" }, 400);
+
+  const target = db
+    .query<UserRow, [string]>("SELECT * FROM users WHERE username = ? AND is_bot = 0")
+    .get(username);
+  if (!target) return c.json({ error: "Usuário não encontrado" }, 404);
+  if (target.id === me.id) return c.json({ error: "Você não pode adicionar a si mesmo" }, 400);
+
+  const existing = friendshipBetween(me.id, target.id);
+  if (existing) {
+    if (existing.status === "accepted") {
+      return c.json({ error: "Vocês já são amigos" }, 409);
+    }
+    if (existing.requester_id === me.id) {
+      return c.json({ error: "Você já enviou um pedido para essa pessoa" }, 409);
+    }
+    // A pessoa já tinha mandado pedido: aceita automaticamente.
+    const t = now();
+    db.query("UPDATE friendships SET status = 'accepted', accepted_at = ? WHERE id = ?").run(
+      t,
+      existing.id,
+    );
+    notifyFriendsChanged(me.id, target.id);
+    return c.json({
+      friendship: { id: existing.id, status: "accepted", user: publicUser(target) },
+      autoAccepted: true,
+    });
+  }
+
+  const id = newId();
+  db.query(
+    "INSERT INTO friendships (id, requester_id, addressee_id, status, created_at) VALUES (?, ?, ?, 'pending', ?)",
+  ).run(id, me.id, target.id, now());
+  notifyFriendsChanged(me.id, target.id);
+  return c.json(
+    { friendship: { id, status: "pending", user: publicUser(target) }, autoAccepted: false },
+    201,
+  );
+});
+
+/** Aceita um pedido de amizade recebido. */
+app.post("/friends/requests/:id/accept", requireAuth, (c) => {
+  const me = c.get("user");
+  const f = db
+    .query<FriendshipRow, [string]>("SELECT * FROM friendships WHERE id = ?")
+    .get(c.req.param("id"));
+  if (!f) return c.json({ error: "Pedido não encontrado" }, 404);
+  if (f.addressee_id !== me.id) {
+    return c.json({ error: "Só quem recebeu o pedido pode aceitar" }, 403);
+  }
+  if (f.status === "accepted") {
+    return c.json({ ok: true, alreadyFriends: true, since: f.accepted_at });
+  }
+  if (f.status !== "pending") return c.json({ error: "Pedido não está mais pendente" }, 409);
+
+  const t = now();
+  db.query("UPDATE friendships SET status = 'accepted', accepted_at = ? WHERE id = ?").run(t, f.id);
+  notifyFriendsChanged(f.requester_id, f.addressee_id);
+  const requester = userById(f.requester_id);
+  return c.json({ ok: true, since: t, friend: requester ? { ...publicUser(requester), since: t } : null });
+});
+
+/** Recusa um pedido recebido ou cancela um pedido enviado. */
+app.post("/friends/requests/:id/decline", requireAuth, (c) => {
+  const me = c.get("user");
+  const f = db
+    .query<FriendshipRow, [string]>("SELECT * FROM friendships WHERE id = ?")
+    .get(c.req.param("id"));
+  if (!f) return c.json({ error: "Pedido não encontrado" }, 404);
+  if (f.requester_id !== me.id && f.addressee_id !== me.id) {
+    return c.json({ error: "Pedido não pertence a você" }, 403);
+  }
+  if (f.status !== "pending") {
+    return c.json({ error: "Só é possível cancelar pedidos pendentes" }, 409);
+  }
+  db.query("DELETE FROM friendships WHERE id = ?").run(f.id);
+  notifyFriendsChanged(f.requester_id, f.addressee_id);
+  return c.json({ ok: true });
+});
+
+/** Desfaz uma amizade. */
+app.delete("/friends/:userId", requireAuth, (c) => {
+  const me = c.get("user");
+  const otherId = c.req.param("userId");
+  const res = db
+    .query(
+      `DELETE FROM friendships WHERE status = 'accepted'
+       AND ((requester_id = ? AND addressee_id = ?) OR (requester_id = ? AND addressee_id = ?))`,
+    )
+    .run(me.id, otherId, otherId, me.id);
+  if (res.changes === 0) return c.json({ error: "Amizade não encontrada" }, 404);
+  notifyFriendsChanged(me.id, otherId);
+  return c.json({ ok: true });
+});
+
+// ---------------------------------------------------------------------------
+// Mensagens diretas (DMs)
+// ---------------------------------------------------------------------------
+
+/** Lista as conversas diretas do usuário, da mais recente para a mais antiga. */
+app.get("/dms", requireAuth, (c) => {
+  const me = c.get("user");
+  const rows = db
+    .query<DmChannelRow, [string, string]>(
+      `SELECT c.* FROM dm_channels c
+       LEFT JOIN (
+         SELECT dm_id, MAX(created_at) AS last_at FROM dm_messages GROUP BY dm_id
+       ) m ON m.dm_id = c.id
+       WHERE c.user_a = ? OR c.user_b = ?
+       ORDER BY COALESCE(m.last_at, c.created_at) DESC`,
+    )
+    .all(me.id, me.id);
+  return c.json({ dms: rows.map((d) => dmConversationDto(d, me.id)) });
+});
+
+/** Abre (ou cria) a conversa direta com um amigo. */
+app.post("/dms", requireAuth, async (c) => {
+  const me = c.get("user");
+  const body = await c.req.json().catch(() => null);
+  const otherId = typeof body?.userId === "string" ? body.userId : "";
+  if (!otherId) return c.json({ error: "Informe o usuário" }, 400);
+  if (otherId === me.id) return c.json({ error: "Você não pode conversar consigo mesmo" }, 400);
+
+  const other = userById(otherId);
+  if (!other || other.is_bot) return c.json({ error: "Usuário não encontrado" }, 404);
+  if (!areFriends(me.id, otherId)) {
+    return c.json(
+      { error: "Só é possível mandar mensagem para amigos. Envie um pedido de amizade primeiro." },
+      403,
+    );
+  }
+
+  const [a, b] = me.id < otherId ? [me.id, otherId] : [otherId, me.id];
+  let dm = db
+    .query<DmChannelRow, [string, string]>("SELECT * FROM dm_channels WHERE user_a = ? AND user_b = ?")
+    .get(a, b);
+  const created = !dm;
+  if (!dm) {
+    const id = newId();
+    db.query("INSERT INTO dm_channels (id, user_a, user_b, created_at) VALUES (?, ?, ?, ?)").run(
+      id,
+      a,
+      b,
+      now(),
+    );
+    dm = db.query<DmChannelRow, [string]>("SELECT * FROM dm_channels WHERE id = ?").get(id)!;
+  }
+  return c.json({ dm: dmConversationDto(dm, me.id) }, created ? 201 : 200);
+});
+
+app.get("/dms/:id/messages", requireAuth, (c) => {
+  const me = c.get("user");
+  const access = dmAccess(c.req.param("id"), me.id);
+  if ("error" in access) return c.json({ error: access.error }, access.status);
+
+  const rawLimit = Number.parseInt(c.req.query("limit") ?? "50", 10);
+  const limit = Math.min(Math.max(Number.isFinite(rawLimit) ? rawLimit : 50, 1), 100);
+  const before = c.req.query("before");
+
+  const baseSelect = `SELECT m.*, u.username AS author_username, u.display_name AS author_display_name,
+                             u.is_bot AS author_is_bot
+                      FROM dm_messages m JOIN users u ON u.id = m.author_id`;
+  const rows = before
+    ? db
+        .query<DmMessageRow, [string, string, number]>(
+          `${baseSelect} WHERE m.dm_id = ? AND m.id < ? ORDER BY m.id DESC LIMIT ?`,
+        )
+        .all(access.dm.id, before, limit)
+    : db
+        .query<DmMessageRow, [string, number]>(
+          `${baseSelect} WHERE m.dm_id = ? ORDER BY m.id DESC LIMIT ?`,
+        )
+        .all(access.dm.id, limit);
+
+  rows.reverse();
+  return c.json({ messages: rows.map(dmMessageDto) });
+});
+
+app.post("/dms/:id/messages", requireAuth, async (c) => {
+  const me = c.get("user");
+  const access = dmAccess(c.req.param("id"), me.id);
+  if ("error" in access) return c.json({ error: access.error }, access.status);
+
+  const otherId = access.dm.user_a === me.id ? access.dm.user_b : access.dm.user_a;
+  if (!areFriends(me.id, otherId)) {
+    return c.json({ error: "Vocês não são mais amigos. Envie um novo pedido de amizade." }, 403);
+  }
+
+  const parsed = messageSchema.safeParse(await c.req.json().catch(() => null));
+  if (!parsed.success) return c.json({ error: firstIssue(parsed.error) }, 400);
+
+  const id = newId();
+  db.query(
+    "INSERT INTO dm_messages (id, dm_id, author_id, content, attachment_url, created_at) VALUES (?, ?, ?, ?, ?, ?)",
+  ).run(
+    id,
+    access.dm.id,
+    me.id,
+    parsed.data.content?.trim() ?? "",
+    parsed.data.attachmentUrl ?? null,
+    now(),
+  );
+
+  const dto = dmMessageDto(getDmMessage(id)!);
+  hub.sendToUsers([access.dm.user_a, access.dm.user_b], { type: "dm.message.create", data: dto });
+  return c.json({ message: dto }, 201);
+});
+
+app.delete("/dm-messages/:id", requireAuth, (c) => {
+  const me = c.get("user");
+  const msg = db
+    .query<DmMessageRow, [string]>("SELECT * FROM dm_messages WHERE id = ?")
+    .get(c.req.param("id"));
+  if (!msg) return c.json({ error: "Mensagem não encontrada" }, 404);
+  if (msg.author_id !== me.id) {
+    return c.json({ error: "Só o autor pode apagar esta mensagem" }, 403);
+  }
+  const dm = db.query<DmChannelRow, [string]>("SELECT * FROM dm_channels WHERE id = ?").get(msg.dm_id);
+  if (!dm) return c.json({ error: "Conversa não encontrada" }, 404);
+
+  db.query("DELETE FROM dm_messages WHERE id = ?").run(msg.id);
+  hub.sendToUsers([dm.user_a, dm.user_b], {
+    type: "dm.message.delete",
+    data: { id: msg.id, dmId: dm.id },
   });
   return c.json({ ok: true });
 });

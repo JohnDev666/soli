@@ -82,7 +82,18 @@ Garantias: só admin confirma (checado no servidor), confirmar duas vezes não d
   - **“seu Soli+ expirou, renove”** — enviado uma vez quando expira.
 - O servidor verifica os lembretes ao iniciar e a cada hora. Os avisos enviados ficam registrados em `bot_notices` para não repetir.
 
-## 5. Compilar e instalar o app
+## 5. Amigos e mensagens diretas (DMs)
+
+- Aba **Amigos** no app: busque uma pessoa pelo `@usuário` (ou nome), envie o pedido e, do outro lado, aceite ou recuse em *Pedidos recebidos*.
+- Se as duas pessoas se pedirem ao mesmo tempo, o segundo pedido **aceita automaticamente**. Quem enviou pode cancelar em *Pedidos enviados*.
+- Só amigos trocam DMs: o servidor bloqueia conversa com quem não é amigo (inclusive depois de desfazer a amizade).
+- Conversas diretas têm histórico paginado, imagens (mesmo upload e limites do plano), “digitando…”, apagar a própria mensagem e chegam em tempo real pelo WebSocket (`dm.message.create`, `dm.message.delete`, `dm.typing`).
+- A aba **Amigos** mostra um contador no ícone quando há pedidos recebidos ou DMs não lidas.
+- Contas do bot não podem ser adicionadas nem recebem DM.
+
+Rotas principais: `GET /friends`, `GET /users/search?q=`, `POST /friends/requests`, `POST /friends/requests/:id/accept`, `POST /friends/requests/:id/decline`, `DELETE /friends/:userId`, `GET /dms`, `POST /dms`, `GET/POST /dms/:id/messages`, `DELETE /dm-messages/:id`.
+
+## 6. Compilar e instalar o app
 
 ```bash
 ./scripts/build-apk.sh          # compila e copia para dist/soli-debug.apk
@@ -95,23 +106,23 @@ Pré-requisitos (já instalados neste Termux): `openjdk-21`, `aapt2`, Android SD
 - Em outro aparelho na mesma rede Wi-Fi: na tela de login toque em *Servidor* e troque para `http://IP-DO-CELULAR:8787`.
 - Na VPS (depois): troque para `https://api.seudominio.com` na mesma tela — nada mais muda.
 
-## 6. O que já funciona
+## 7. O que já funciona
 
 - Cadastro/login (Argon2id, sessão de 30 dias), primeiro usuário admin
 - Servidores, canais de texto, convites, membros online
 - Mensagens em tempo real, histórico com paginação, apagar mensagem, indicador de "digitando…"
 - **Cargos** com cor, atribuição a membros e limites por plano
+- **Amigos** (busca por @usuário, pedidos, aceitar/recusar/cancelar, desfazer) e **DMs** em tempo real com imagens e “digitando…”
 - Upload de imagens (PNG/JPG/GIF/WEBP; 8 MB, ou 25 MB para assinantes Soli+)
 - Loja com plano **Soli+ (R$ 9,90 / 30 dias)**, cobrança Pix manual, painel admin
 - **Soli Bot** com boas-vindas, confirmação de pagamento e lembretes de renovação/expiração
 - Tema escuro próprio, ícone próprio — 100% nativo
 
-## 7. Próximos passos
+## 8. Próximos passos
 
 - [ ] Voz (LiveKit Android SDK) e compartilhamento de tela
 - [ ] Permissões por cargo (quem apaga mensagens, quem cria canais etc.)
-- [ ] DMs e amizades
-- [ ] Notificações push (FCM) e ícone de não lidas no app
+- [ ] Notificações push (FCM) e ícone de não lidas no app (hoje o contador de DMs/pedidos só aparece com o app aberto)
 - [ ] Cobrança Pix automática via PSP (webhook) — o modelo de pagamentos já está pronto
 - [ ] Deploy em VPS com HTTPS e remover `usesCleartextTraffic`
 
