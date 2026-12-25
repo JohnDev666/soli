@@ -2,6 +2,7 @@ package app.soli.android.data
 
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.withContext
+import kotlinx.serialization.decodeFromString
 import kotlinx.serialization.encodeToString
 import kotlinx.serialization.json.Json
 import okhttp3.MediaType.Companion.toMediaType
@@ -61,8 +62,8 @@ class Api {
         }
 
     private suspend inline fun <reified T> get(path: String): T = json.decodeFromString(call("GET", path))
-    private suspend inline fun <reified T> post(path: String, body: Any? = null): T =
-        json.decodeFromString(call("POST", path, body?.let { json.encodeToString(it) }))
+    private suspend inline fun <reified T> post(path: String, bodyJson: String? = null): T =
+        json.decodeFromString(call("POST", path, bodyJson))
 
     // ------------------------------ Auth ------------------------------------
 
@@ -71,10 +72,13 @@ class Api {
         email: String,
         password: String,
         displayName: String?,
-    ): AuthResponse = post("/auth/register", RegisterBody(username, email, password, displayName))
+    ): AuthResponse = post(
+        "/auth/register",
+        json.encodeToString(RegisterBody(username, email, password, displayName)),
+    )
 
     suspend fun login(login: String, password: String): AuthResponse =
-        post("/auth/login", LoginBody(login, password))
+        post("/auth/login", json.encodeToString(LoginBody(login, password)))
 
     suspend fun logout() {
         call("POST", "/auth/logout", "{}")
@@ -86,12 +90,13 @@ class Api {
 
     suspend fun guilds(): GuildsResponse = get("/guilds")
 
-    suspend fun createGuild(name: String): GuildResponse = post("/guilds", NameBody(name))
+    suspend fun createGuild(name: String): GuildResponse =
+        post("/guilds", json.encodeToString(NameBody(name)))
 
     suspend fun guild(id: String): GuildResponse = get("/guilds/$id")
 
     suspend fun createChannel(guildId: String, name: String): ChannelResponse =
-        post("/guilds/$guildId/channels", NameBody(name))
+        post("/guilds/$guildId/channels", json.encodeToString(NameBody(name)))
 
     suspend fun createInvite(guildId: String): InviteCodeResponse = post("/guilds/$guildId/invites")
 
@@ -114,7 +119,10 @@ class Api {
     }
 
     suspend fun sendMessage(channelId: String, content: String, attachmentUrl: String?): MessageResponse =
-        post("/channels/$channelId/messages", SendMessageBody(content, attachmentUrl))
+        post(
+            "/channels/$channelId/messages",
+            json.encodeToString(SendMessageBody(content, attachmentUrl)),
+        )
 
     suspend fun deleteMessage(id: String) {
         call("DELETE", "/messages/$id")
@@ -135,7 +143,7 @@ class Api {
                         ?: "Erro ${res.code}"
                     throw ApiException(res.code, msg)
                 }
-                json.decodeFromString(text)
+                json.decodeFromString<UploadResponse>(text)
             }
         }
 
@@ -143,7 +151,8 @@ class Api {
 
     suspend fun plans(): PlansResponse = get("/plans")
 
-    suspend fun createPayment(planCode: String): PaymentResponse = post("/payments", PlanBody(planCode))
+    suspend fun createPayment(planCode: String): PaymentResponse =
+        post("/payments", json.encodeToString(PlanBody(planCode)))
 
     suspend fun myPayments(): PaymentsResponse = get("/payments/mine")
 
