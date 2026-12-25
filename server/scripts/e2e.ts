@@ -1,8 +1,37 @@
 /**
- * Teste ponta a ponta da API (roda contra um servidor já iniciado).
+ * Teste ponta a ponta da API.
+ * Sem argumentos: sobe um servidor temporário na porta 8799 com banco próprio
+ * (não mexe no banco real). Com argumento: roda contra a URL informada.
  * Uso: bun scripts/e2e.ts [baseUrl]
  */
-const BASE = process.argv[2] ?? "http://127.0.0.1:8787";
+import { spawn } from "bun";
+import { mkdtempSync, rmSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
+
+let BASE = process.argv[2] ?? "";
+let serverProc: ReturnType<typeof spawn> | null = null;
+let tempDir: string | null = null;
+
+if (!BASE) {
+  tempDir = mkdtempSync(join(tmpdir(), "soli-e2e-"));
+  const port = 8799;
+  BASE = `http://127.0.0.1:${port}`;
+  serverProc = spawn(["bun", "src/index.ts"], {
+    cwd: join(import.meta.dir, ".."),
+    env: { ...process.env, PORT: String(port), DB_PATH: join(tempDir, "e2e.db") },
+    stdout: "ignore",
+    stderr: "ignore",
+  });
+  for (let i = 0; i < 60; i++) {
+    try {
+      const r = await fetch(BASE + "/");
+      if (r.ok) break;
+    } catch {}
+    await Bun.sleep(100);
+  }
+}
+
 const suffix = Date.now().toString(36).slice(-6);
 
 let failures = 0;
@@ -191,5 +220,7 @@ const confirmCanceled = await api("POST", `/admin/payments/${pay2.json.payment.i
 check("não confirma cobrança cancelada", confirmCanceled.status === 409);
 
 sock.ws.close();
+serverProc?.kill();
+if (tempDir) rmSync(tempDir, { recursive: true, force: true });
 console.log(failures === 0 ? "\nTudo certo ✔" : `\n${failures} falha(s) ✘`);
 process.exit(failures === 0 ? 0 : 1);
