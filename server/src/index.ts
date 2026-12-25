@@ -3,7 +3,7 @@ import { cors } from "hono/cors";
 import { z } from "zod";
 import { mkdirSync } from "node:fs";
 import { join } from "node:path";
-import { db } from "./db";
+import { BOT_ID, db } from "./db";
 import {
   createSession,
   getUserByToken,
@@ -17,6 +17,8 @@ import {
 } from "./auth";
 import { hub, websocketHandlers, type WsData } from "./gateway";
 import { buildStaticPixPayload, makeTxid } from "./pix";
+import { LIMITS, limitsFor, ownedGuildCount, roleCount } from "./limits";
+import { notifyPaymentConfirmed, notifyWelcome, runExpiryReminders } from "./bot";
 
 const app = new Hono<AppEnv>();
 app.use(
@@ -60,6 +62,15 @@ interface MessageRow {
   edited_at: number | null;
   author_username: string;
   author_display_name: string;
+  author_is_bot: number;
+}
+interface RoleRow {
+  id: string;
+  guild_id: string;
+  name: string;
+  color: string;
+  position: number;
+  created_at: number;
 }
 interface PlanRow {
   code: string;
@@ -114,6 +125,27 @@ function guildChannels(guildId: string) {
     .map(channelDto);
 }
 
+function roleDto(r: RoleRow) {
+  return { id: r.id, guildId: r.guild_id, name: r.name, color: r.color, position: r.position };
+}
+
+function guildRoles(guildId: string) {
+  return db
+    .query<RoleRow, [string]>("SELECT * FROM roles WHERE guild_id = ? ORDER BY position, created_at")
+    .all(guildId)
+    .map(roleDto);
+}
+
+function memberRoles(guildId: string, userId: string) {
+  return db
+    .query<RoleRow, [string, string]>(
+      `SELECT r.* FROM member_roles mr JOIN roles r ON r.id = mr.role_id
+       WHERE mr.guild_id = ? AND mr.user_id = ? ORDER BY r.position, r.created_at`,
+    )
+    .all(guildId, userId)
+    .map(roleDto);
+}
+
 function guildMembers(guildId: string) {
   return db
     .query<{ id: string; username: string; display_name: string }, [string]>(
@@ -121,7 +153,12 @@ function guildMembers(guildId: string) {
        JOIN users u ON u.id = m.user_id WHERE m.guild_id = ? ORDER BY m.joined_at`,
     )
     .all(guildId)
-    .map((u) => ({ id: u.id, username: u.username, displayName: u.display_name }));
+    .map((u) => ({
+      id: u.id,
+      username: u.username,
+      displayName: u.display_name,
+      roles: memberRoles(guildId, u.id),
+    }));
 }
 
 function guildDto(g: GuildRow) {
@@ -132,7 +169,12 @@ function messageDto(m: MessageRow) {
   return {
     id: m.id,
     channelId: m.channel_id,
-    author: { id: m.author_id, username: m.author_username, displayName: m.author_display_name },
+    author: {
+      id: m.author_id,
+      username: m.author_username,
+      displayName: m.author_display_name,
+      isBot: !!m.author_is_bot,
+    },
     content: m.content,
     attachmentUrl: m.attachment_url,
     createdAt: m.created_at,
@@ -144,7 +186,8 @@ function getMessage(id: string): MessageRow | null {
   return (
     db
       .query<MessageRow, [string]>(
-        `SELECT m.*, u.username AS author_username, u.display_name AS author_display_name
+        `SELECT m.*, u.username AS author_username, u.display_name AS author_display_name,
+                u.is_bot AS author_is_bot
          FROM messages m JOIN users u ON u.id = m.author_id WHERE m.id = ?`,
       )
       .get(id) ?? null
@@ -263,7 +306,7 @@ app.post("/auth/register", async (c) => {
   const exists = db.query("SELECT 1 FROM users WHERE username = ? OR email = ?").get(username, email);
   if (exists) return c.json({ error: "Usuário ou e-mail já cadastrado" }, 409);
 
-  const count = db.query<{ n: number }, []>("SELECT COUNT(*) AS n FROM users").get()!.n;
+  const count = db.query<{ n: number }, []>("SELECT COUNT(*) AS n FROM users WHERE is_bot = 0").get()!.n;
   const isAdmin = count === 0 ? 1 : 0;
   const id = newId();
   const hash = await Bun.password.hash(password, { algorithm: "argon2id" });
@@ -273,9 +316,11 @@ app.post("/auth/register", async (c) => {
 
   if (isAdmin) seedDefaultGuild(id);
 
+  const created = db.query<UserRow, [string]>("SELECT * FROM users WHERE id = ?").get(id)!;
+  notifyWelcome(created);
+
   const token = createSession(id);
-  const user = db.query<UserRow, [string]>("SELECT * FROM users WHERE id = ?").get(id)!;
-  return c.json({ token, user: publicUser(user) }, 201);
+  return c.json({ token, user: publicUser(created) }, 201);
 });
 
 app.post("/auth/login", async (c) => {
@@ -285,7 +330,7 @@ app.post("/auth/login", async (c) => {
   if (!login || !password) return c.json({ error: "Informe usuário/e-mail e senha" }, 400);
 
   const user = db
-    .query<UserRow, [string]>("SELECT * FROM users WHERE username = ? OR email = ?")
+    .query<UserRow, [string]>("SELECT * FROM users WHERE (username = ? OR email = ?) AND is_bot = 0")
     .get(login, login);
   if (!user || !(await Bun.password.verify(password, user.password_hash))) {
     return c.json({ error: "Usuário ou senha inválidos" }, 401);
@@ -328,6 +373,21 @@ app.post("/guilds", requireAuth, async (c) => {
     return c.json({ error: "Nome do servidor: 2 a 50 caracteres" }, 400);
   }
 
+  const limits = limitsFor(user.id);
+  const owned = ownedGuildCount(user.id);
+  if (owned >= limits.maxOwnedGuilds) {
+    return c.json(
+      {
+        error:
+          `Você já é dono de ${owned} servidores (limite do plano ${limits === LIMITS.plus ? "Soli+" : "gratuito"}).` +
+          (limits === LIMITS.plus
+            ? ""
+            : ` Assine o Soli+ para criar até ${LIMITS.plus.maxOwnedGuilds} servidores.`),
+      },
+      403,
+    );
+  }
+
   const t = now();
   const guildId = newId();
   db.query("INSERT INTO guilds (id, name, owner_id, created_at) VALUES (?, ?, ?, ?)").run(
@@ -362,7 +422,13 @@ app.get("/guilds/:id", requireAuth, (c) => {
   if (!guild) return c.json({ error: "Servidor não encontrado" }, 404);
   if (!isMember(guild.id, user.id)) return c.json({ error: "Você não é membro deste servidor" }, 403);
   return c.json({
-    guild: { ...guildDto(guild), members: guildMembers(guild.id), online: hub.onlineUserIds() },
+    guild: {
+      ...guildDto(guild),
+      members: guildMembers(guild.id),
+      online: hub.onlineUserIds(),
+      roles: guildRoles(guild.id),
+      roleLimit: limitsFor(guild.owner_id).maxRolesPerGuild,
+    },
   });
 });
 
@@ -473,6 +539,114 @@ app.post("/guilds/:id/leave", requireAuth, (c) => {
 });
 
 // ---------------------------------------------------------------------------
+// Cargos (roles)
+// ---------------------------------------------------------------------------
+
+function ownedGuild(guildId: string, userId: string) {
+  const guild = db.query<GuildRow, [string]>("SELECT * FROM guilds WHERE id = ?").get(guildId);
+  if (!guild) return { error: "Servidor não encontrado", status: 404 as const };
+  if (guild.owner_id !== userId) return { error: "Só o dono pode gerenciar cargos", status: 403 as const };
+  return { guild };
+}
+
+const roleSchema = z.object({
+  name: z.string().trim().min(1, "Informe o nome do cargo").max(30, "Nome do cargo: até 30 caracteres"),
+  color: z.string().regex(/^#[0-9A-Fa-f]{6}$/, "Cor inválida (use #RRGGBB)").optional(),
+});
+
+app.post("/guilds/:id/roles", requireAuth, async (c) => {
+  const user = c.get("user");
+  const access = ownedGuild(c.req.param("id"), user.id);
+  if ("error" in access) return c.json({ error: access.error }, access.status);
+
+  const parsed = roleSchema.safeParse(await c.req.json().catch(() => null));
+  if (!parsed.success) return c.json({ error: firstIssue(parsed.error) }, 400);
+
+  const limits = limitsFor(access.guild.owner_id);
+  const count = roleCount(access.guild.id);
+  if (count >= limits.maxRolesPerGuild) {
+    return c.json(
+      {
+        error:
+          `Limite de ${limits.maxRolesPerGuild} cargos por servidor no plano ${limits === LIMITS.plus ? "Soli+" : "gratuito"}.` +
+          (limits === LIMITS.plus ? "" : ` Assine o Soli+ para ter até ${LIMITS.plus.maxRolesPerGuild} cargos.`),
+      },
+      403,
+    );
+  }
+
+  const id = newId();
+  db.query("INSERT INTO roles (id, guild_id, name, color, position, created_at) VALUES (?, ?, ?, ?, ?, ?)").run(
+    id,
+    access.guild.id,
+    parsed.data.name,
+    (parsed.data.color ?? "#7C6CFF").toUpperCase(),
+    count,
+    now(),
+  );
+  const role = db.query<RoleRow, [string]>("SELECT * FROM roles WHERE id = ?").get(id)!;
+  const dto = roleDto(role);
+  hub.broadcastGuild(access.guild.id, { type: "role.create", data: dto });
+  return c.json({ role: dto, roleLimit: limits.maxRolesPerGuild }, 201);
+});
+
+app.delete("/roles/:id", requireAuth, (c) => {
+  const user = c.get("user");
+  const role = db.query<RoleRow, [string]>("SELECT * FROM roles WHERE id = ?").get(c.req.param("id"));
+  if (!role) return c.json({ error: "Cargo não encontrado" }, 404);
+  const access = ownedGuild(role.guild_id, user.id);
+  if ("error" in access) return c.json({ error: access.error }, access.status);
+
+  db.query("DELETE FROM roles WHERE id = ?").run(role.id);
+  hub.broadcastGuild(role.guild_id, {
+    type: "role.delete",
+    data: { id: role.id, guildId: role.guild_id },
+  });
+  return c.json({ ok: true });
+});
+
+app.post("/guilds/:id/members/:userId/roles", requireAuth, async (c) => {
+  const user = c.get("user");
+  const guildId = c.req.param("id");
+  const targetId = c.req.param("userId");
+  const access = ownedGuild(guildId, user.id);
+  if ("error" in access) return c.json({ error: access.error }, access.status);
+  if (!isMember(guildId, targetId)) return c.json({ error: "Esse usuário não é membro do servidor" }, 404);
+
+  const body = await c.req.json().catch(() => null);
+  const roleId = typeof body?.roleId === "string" ? body.roleId : "";
+  const role = db
+    .query<RoleRow, [string, string]>("SELECT * FROM roles WHERE id = ? AND guild_id = ?")
+    .get(roleId, guildId);
+  if (!role) return c.json({ error: "Cargo não encontrado neste servidor" }, 404);
+
+  db.query(
+    "INSERT OR IGNORE INTO member_roles (guild_id, user_id, role_id, assigned_at) VALUES (?, ?, ?, ?)",
+  ).run(guildId, targetId, role.id, now());
+  const roles = memberRoles(guildId, targetId);
+  hub.broadcastGuild(guildId, { type: "member.update", data: { guildId, userId: targetId, roles } });
+  return c.json({ roles });
+});
+
+app.delete("/guilds/:id/members/:userId/roles/:roleId", requireAuth, (c) => {
+  const user = c.get("user");
+  const guildId = c.req.param("id");
+  const targetId = c.req.param("userId");
+  const roleId = c.req.param("roleId");
+  const access = ownedGuild(guildId, user.id);
+  if ("error" in access) return c.json({ error: access.error }, access.status);
+
+  db.query("DELETE FROM member_roles WHERE guild_id = ? AND user_id = ? AND role_id = ?").run(
+    guildId,
+    targetId,
+    roleId,
+  );
+  const roles = memberRoles(guildId, targetId);
+  hub.broadcastGuild(guildId, { type: "member.update", data: { guildId, userId: targetId, roles } });
+  return c.json({ roles });
+});
+
+// ---------------------------------------------------------------------------
 // Mensagens
 // ---------------------------------------------------------------------------
 
@@ -494,7 +668,8 @@ app.get("/channels/:id/messages", requireAuth, (c) => {
   const limit = Math.min(Math.max(Number.isFinite(rawLimit) ? rawLimit : 50, 1), 100);
   const before = c.req.query("before");
 
-  const baseSelect = `SELECT m.*, u.username AS author_username, u.display_name AS author_display_name
+  const baseSelect = `SELECT m.*, u.username AS author_username, u.display_name AS author_display_name,
+                             u.is_bot AS author_is_bot
                       FROM messages m JOIN users u ON u.id = m.author_id`;
   const rows = before
     ? db
@@ -553,6 +728,9 @@ app.delete("/messages/:id", requireAuth, (c) => {
   const user = c.get("user");
   const msg = db.query<MessageRow, [string]>("SELECT * FROM messages WHERE id = ?").get(c.req.param("id"));
   if (!msg) return c.json({ error: "Mensagem não encontrada" }, 404);
+  if (msg.author_id === BOT_ID) {
+    return c.json({ error: "Mensagens do Soli Bot não podem ser apagadas" }, 403);
+  }
 
   const channel = db.query<ChannelRow, [string]>("SELECT * FROM channels WHERE id = ?").get(msg.channel_id)!;
   const guild = db.query<GuildRow, [string]>("SELECT * FROM guilds WHERE id = ?").get(channel.guild_id)!;
@@ -572,8 +750,6 @@ app.delete("/messages/:id", requireAuth, (c) => {
 // Upload de imagens
 // ---------------------------------------------------------------------------
 
-const MAX_UPLOAD_BASE = 8 * 1024 * 1024;
-const MAX_UPLOAD_PLUS = 25 * 1024 * 1024;
 const ALLOWED_TYPES: Record<string, string> = {
   "image/png": "png",
   "image/jpeg": "jpg",
@@ -590,8 +766,7 @@ app.post("/upload", requireAuth, async (c) => {
   const ext = ALLOWED_TYPES[file.type];
   if (!ext) return c.json({ error: "Formato não suportado (use PNG, JPG, GIF ou WEBP)" }, 415);
 
-  const hasPlus = activeEntitlements(user.id).some((e) => e.planCode === "soli_plus");
-  const max = hasPlus ? MAX_UPLOAD_PLUS : MAX_UPLOAD_BASE;
+  const max = limitsFor(user.id).maxUploadBytes;
   if (file.size > max) {
     return c.json(
       { error: `Arquivo muito grande (máximo ${Math.round(max / 1024 / 1024)} MB no seu plano)` },
@@ -699,7 +874,9 @@ app.post("/admin/payments/:id/confirm", requireAuth, requireAdmin, (c) => {
   const result = db.transaction(() => {
     const p = db.query<PaymentRow, [string]>("SELECT * FROM payments WHERE id = ?").get(id);
     if (!p) return { status: 404 as const, error: "Pagamento não encontrado" };
-    if (p.status === "paid") return { status: 200 as const, payment: p, alreadyPaid: true };
+    if (p.status === "paid") {
+      return { status: 200 as const, payment: p, alreadyPaid: true, planName: "", endsAt: 0 };
+    }
     if (p.status !== "pending") {
       return { status: 409 as const, error: `Pagamento está como '${p.status}' e não pode ser confirmado` };
     }
@@ -717,18 +894,23 @@ app.post("/admin/payments/:id/confirm", requireAuth, requireAdmin, (c) => {
         "SELECT * FROM entitlements WHERE user_id = ? AND plan_code = ? AND ends_at > ? ORDER BY ends_at DESC LIMIT 1",
       )
       .get(p.user_id, p.plan_code, t);
+    let endsAt: number;
     if (active) {
+      endsAt = active.ends_at + duration;
       db.query("UPDATE entitlements SET ends_at = ends_at + ? WHERE id = ?").run(duration, active.id);
     } else {
+      endsAt = t + duration;
       db.query(
         "INSERT INTO entitlements (id, user_id, plan_code, starts_at, ends_at, payment_id) VALUES (?, ?, ?, ?, ?, ?)",
-      ).run(newId(), p.user_id, p.plan_code, t, t + duration, p.id);
+      ).run(newId(), p.user_id, p.plan_code, t, endsAt, p.id);
     }
 
     return {
       status: 200 as const,
       payment: { ...p, status: "paid", paid_at: t, confirmed_by: admin.id },
       alreadyPaid: false,
+      planName: plan.name,
+      endsAt,
     };
   })();
 
@@ -739,6 +921,7 @@ app.post("/admin/payments/:id/confirm", requireAuth, requireAdmin, (c) => {
       type: "payment.update",
       data: paymentDto(result.payment),
     });
+    notifyPaymentConfirmed(result.payment.user_id, result.planName, result.endsAt);
   }
   return c.json({
     payment: paymentDto(result.payment),
@@ -795,3 +978,7 @@ const server = Bun.serve<WsData>({
 });
 
 console.log(`Soli API rodando em http://localhost:${server.port}`);
+
+// Avisos do Soli Bot: lembretes de renovação do Soli+ ao iniciar e a cada hora.
+runExpiryReminders();
+setInterval(runExpiryReminders, 60 * 60 * 1000);

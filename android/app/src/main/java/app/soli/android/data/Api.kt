@@ -108,6 +108,21 @@ class Api {
         call("POST", "/guilds/$guildId/leave", "{}")
     }
 
+    // ------------------------------ Cargos ----------------------------------
+
+    suspend fun createRole(guildId: String, name: String, color: String): RoleResponse =
+        post("/guilds/$guildId/roles", json.encodeToString(RoleBody(name, color)))
+
+    suspend fun deleteRole(roleId: String) {
+        call("DELETE", "/roles/$roleId")
+    }
+
+    suspend fun assignRole(guildId: String, userId: String, roleId: String): MemberRolesResponse =
+        post("/guilds/$guildId/members/$userId/roles", json.encodeToString(RoleIdBody(roleId)))
+
+    suspend fun removeRole(guildId: String, userId: String, roleId: String): MemberRolesResponse =
+        json.decodeFromString(call("DELETE", "/guilds/$guildId/members/$userId/roles/$roleId"))
+
     // ---------------------------- Mensagens ---------------------------------
 
     suspend fun messages(channelId: String, before: String? = null, limit: Int = 50): MessagesResponse {
@@ -183,6 +198,12 @@ class Api {
 
     @kotlinx.serialization.Serializable
     private data class PlanBody(val planCode: String)
+
+    @kotlinx.serialization.Serializable
+    private data class RoleBody(val name: String, val color: String)
+
+    @kotlinx.serialization.Serializable
+    private data class RoleIdBody(val roleId: String)
 
     @kotlinx.serialization.Serializable
     private data class SendMessageBody(val content: String, val attachmentUrl: String?)

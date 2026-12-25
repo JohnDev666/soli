@@ -1,15 +1,17 @@
 # Soli
 
-Clone enxuto do Discord: **app Android nativo (Kotlin + Jetpack Compose)** + **servidor local (Bun + SQLite)** com **Pix manual (QR Code estático)** apontando para a sua chave do Caixa Tem.
+Clone enxuto do Discord: **app Android nativo (Kotlin + Jetpack Compose)** + **servidor local (Bun + SQLite)** com **Pix manual (QR Code estático)** apontando para a sua chave Pix (de qualquer banco).
 
 ```
 soli/
 ├── server/                  API + WebSocket + banco SQLite (Bun)
-│   ├── src/index.ts         rotas REST, uploads, Pix, admin
+│   ├── src/index.ts         rotas REST, uploads, Pix, admin, cargos
 │   ├── src/gateway.ts       WebSocket (tempo real)
 │   ├── src/pix.ts           gerador de BR Code Pix (EMV + CRC16)
+│   ├── src/limits.ts        limites dos planos (grátis x Soli+)
+│   ├── src/bot.ts           avisos da conta "Soli Bot"
 │   ├── src/db.ts            schema SQLite
-│   ├── scripts/e2e.ts       teste ponta a ponta da API
+│   ├── scripts/e2e.ts       teste ponta a ponta (servidor + banco temporários)
 │   ├── .env                 SUA chave Pix fica aqui (não versionar)
 │   └── data/soli.db         banco local (criado ao rodar)
 ├── android/                 app nativo Android
@@ -29,30 +31,58 @@ bun run start          # http://127.0.0.1:8787  (ou: bun run dev, com reload)
 
 - O banco fica em `server/data/soli.db` (SQLite). Backup = copiar esse arquivo.
 - **O primeiro usuário cadastrado vira administrador** e ganha o servidor padrão **Soli** com o canal `#geral` e o convite `soli`.
-- Testes: `bun test` (BR Code) e `bun scripts/e2e.ts` (API completa, com o servidor rodando).
+- Testes: `bun test` (BR Code + lembretes do bot) e `bun scripts/e2e.ts` (API completa; sobe sozinho um servidor e um banco temporários, então pode rodar com o servidor real ligado sem medo).
 
-### Configurar o Pix do Caixa Tem
+### Configurar o Pix
 
 Edite `server/.env`:
 
 ```env
-PIX_KEY=sua-chave-pix-do-caixa-tem   # CPF, e-mail, telefone ou chave aleatória
-PIX_NAME=SEU NOME                    # sem acentos, até 25 caracteres
-PIX_CITY=SAO PAULO                   # sem acentos, até 15 caracteres
+PIX_KEY=sua-chave-pix             # CPF, e-mail, telefone ou chave aleatória (qualquer banco)
+PIX_NAME=SEU NOME                 # sem acentos, até 25 caracteres
+PIX_CITY=SAO PAULO                # sem acentos, até 15 caracteres
 ```
 
 Reinicie o servidor depois de alterar. O `.env` vem com uma **chave de teste**; troque antes de receber dinheiro de verdade.
 
 Como funciona o pagamento manual:
 1. Na aba **Soli+**, o usuário toca em *Pagar com Pix* → o servidor gera um BR Code com valor, `txid` único e sua chave.
-2. O app mostra o QR Code e o *Pix copia e cola*; o usuário paga no Caixa Tem.
+2. O app mostra o QR Code e o *Pix copia e cola*; o usuário paga no app do banco dele.
 3. O usuário toca em *Já paguei* e o pagamento fica **Aguardando**.
-4. Você (admin) abre a aba **Admin**, confere valor + `txid` no extrato do Caixa Tem e toca em **Confirmar pagamento**.
+4. Você (admin) abre a aba **Admin**, confere valor + `txid` no extrato/comprovante do Pix e toca em **Confirmar pagamento**.
 5. O benefício é liberado na hora e o app do usuário é avisado em tempo real (WebSocket).
 
 Garantias: só admin confirma (checado no servidor), confirmar duas vezes não dobra o benefício, cobrança cancelada/expirada não pode ser confirmada, e o `txid` é único por cobrança.
 
-## 2. Compilar e instalar o app
+## 2. Planos e limites
+
+| | Gratuito | Soli+ (R$ 9,90 / 30 dias) |
+|---|---|---|
+| Servidores que você é dono | 5 | 25 |
+| Cargos por servidor | 20 | 200 |
+| Upload de imagem | 8 MB | 25 MB |
+| Selo Soli+ no perfil | — | sim |
+
+- Os limites ficam centralizados em `server/src/limits.ts`. Se um Soli+ expirar e você estiver acima do limite gratuito, **nada é apagado**: você só não consegue criar novos servidores/cargos até renovar.
+- A descrição do plano no banco também é atualizada ao iniciar o servidor.
+
+## 3. Cargos
+
+- No servidor do qual você é dono, toque no ícone de **cargos** (medalha) na barra do topo para criar/apagar cargos (nome + cor).
+- Em **Membros**, cada membro tem o botão *Cargos* para marcar/desmarcar cargos.
+- Os cargos aparecem como etiquetas coloridas na lista de membros. Permissões por cargo (ex.: quem pode apagar mensagens) ainda não existem — é o próximo passo natural.
+
+## 4. Soli Bot
+
+- Conta oficial `@bot` / **Soli Bot** (não faz login e as mensagens dela não podem ser apagadas).
+- Mensagens automáticas no primeiro canal do servidor padrão (ou do primeiro servidor do usuário):
+  - boas-vindas ao se cadastrar;
+  - confirmação de pagamento Soli+ (com a data de validade);
+  - **“seu Soli+ expira em X dia(s), renove”** — enviado uma vez quando faltam até 3 dias;
+  - **“seu Soli+ expirou, renove”** — enviado uma vez quando expira.
+- O servidor verifica os lembretes ao iniciar e a cada hora. Os avisos enviados ficam registrados em `bot_notices` para não repetir.
+
+## 5. Compilar e instalar o app
 
 ```bash
 ./scripts/build-apk.sh          # compila e copia para dist/soli-debug.apk
@@ -65,24 +95,26 @@ Pré-requisitos (já instalados neste Termux): `openjdk-21`, `aapt2`, Android SD
 - Em outro aparelho na mesma rede Wi-Fi: na tela de login toque em *Servidor* e troque para `http://IP-DO-CELULAR:8787`.
 - Na VPS (depois): troque para `https://api.seudominio.com` na mesma tela — nada mais muda.
 
-## 3. O que já funciona
+## 6. O que já funciona
 
 - Cadastro/login (Argon2id, sessão de 30 dias), primeiro usuário admin
 - Servidores, canais de texto, convites, membros online
 - Mensagens em tempo real, histórico com paginação, apagar mensagem, indicador de "digitando…"
+- **Cargos** com cor, atribuição a membros e limites por plano
 - Upload de imagens (PNG/JPG/GIF/WEBP; 8 MB, ou 25 MB para assinantes Soli+)
 - Loja com plano **Soli+ (R$ 9,90 / 30 dias)**, cobrança Pix manual, painel admin
-- Tema escuro próprio, ícone próprio, PWA não — 100% nativo
+- **Soli Bot** com boas-vindas, confirmação de pagamento e lembretes de renovação/expiração
+- Tema escuro próprio, ícone próprio — 100% nativo
 
-## 4. Próximos passos
+## 7. Próximos passos
 
 - [ ] Voz (LiveKit Android SDK) e compartilhamento de tela
+- [ ] Permissões por cargo (quem apaga mensagens, quem cria canais etc.)
 - [ ] DMs e amizades
-- [ ] Cargos/permissões por canal
 - [ ] Notificações push (FCM) e ícone de não lidas no app
 - [ ] Cobrança Pix automática via PSP (webhook) — o modelo de pagamentos já está pronto
 - [ ] Deploy em VPS com HTTPS e remover `usesCleartextTraffic`
 
 ## Aviso
 
-Projeto de estudo independente. Não usa nome, logo nem identidade visual do Discord. O Pix é gerado localmente a partir da sua chave; o app **não** acessa o Caixa Tem nem automatiza nada — a confirmação é manual pelo extrato.
+Projeto de estudo independente. Não usa nome, logo nem identidade visual do Discord. O Pix é gerado localmente a partir da sua chave; o app **não** acessa o app do banco nem automatiza nada — a confirmação é manual pelo extrato/comprovante.

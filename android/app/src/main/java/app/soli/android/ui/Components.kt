@@ -56,6 +56,15 @@ private val AUTHOR_COLORS = listOf(
 
 fun authorColor(key: String): Color = AUTHOR_COLORS[(key.hashCode() and 0x7fffffff) % AUTHOR_COLORS.size]
 
+/** Cores disponíveis para cargos. */
+val ROLE_COLORS = listOf(
+    "#7C6CFF", "#4ADE80", "#FBBF24", "#F472B6", "#38BDF8",
+    "#FB923C", "#F87171", "#A78BFA", "#2DD4BF", "#9CA3AF",
+)
+
+fun parseColor(hex: String): Color =
+    runCatching { Color(AndroidColor.parseColor(hex)) }.getOrDefault(Color(0xFF7C6CFF))
+
 fun formatBRL(cents: Int): String = NumberFormat.getCurrencyInstance(PT_BR).format(cents / 100.0)
 
 fun formatTime(ms: Long): String {

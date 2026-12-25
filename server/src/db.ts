@@ -9,6 +9,8 @@ export const db = new Database(DB_PATH, { create: true });
 db.exec("PRAGMA journal_mode = WAL;");
 db.exec("PRAGMA foreign_keys = ON;");
 
+export const BOT_ID = "bot-soli";
+
 db.exec(`
 CREATE TABLE IF NOT EXISTS users (
   id TEXT PRIMARY KEY,
@@ -17,6 +19,7 @@ CREATE TABLE IF NOT EXISTS users (
   email TEXT NOT NULL UNIQUE,
   password_hash TEXT NOT NULL,
   is_admin INTEGER NOT NULL DEFAULT 0,
+  is_bot INTEGER NOT NULL DEFAULT 0,
   created_at INTEGER NOT NULL
 );
 
@@ -48,6 +51,24 @@ CREATE TABLE IF NOT EXISTS members (
   user_id TEXT NOT NULL REFERENCES users(id) ON DELETE CASCADE,
   joined_at INTEGER NOT NULL,
   PRIMARY KEY (guild_id, user_id)
+);
+
+CREATE TABLE IF NOT EXISTS roles (
+  id TEXT PRIMARY KEY,
+  guild_id TEXT NOT NULL REFERENCES guilds(id) ON DELETE CASCADE,
+  name TEXT NOT NULL,
+  color TEXT NOT NULL DEFAULT '#7C6CFF',
+  position INTEGER NOT NULL DEFAULT 0,
+  created_at INTEGER NOT NULL
+);
+CREATE INDEX IF NOT EXISTS idx_roles_guild ON roles(guild_id, position);
+
+CREATE TABLE IF NOT EXISTS member_roles (
+  guild_id TEXT NOT NULL REFERENCES guilds(id) ON DELETE CASCADE,
+  user_id TEXT NOT NULL REFERENCES users(id) ON DELETE CASCADE,
+  role_id TEXT NOT NULL REFERENCES roles(id) ON DELETE CASCADE,
+  assigned_at INTEGER NOT NULL,
+  PRIMARY KEY (guild_id, user_id, role_id)
 );
 
 CREATE TABLE IF NOT EXISTS messages (
@@ -106,7 +127,27 @@ CREATE TABLE IF NOT EXISTS entitlements (
   payment_id TEXT NOT NULL REFERENCES payments(id)
 );
 CREATE INDEX IF NOT EXISTS idx_entitlements_user ON entitlements(user_id, ends_at);
+
+CREATE TABLE IF NOT EXISTS bot_notices (
+  key TEXT PRIMARY KEY,
+  created_at INTEGER NOT NULL
+);
 `);
+
+/** Migrações simples para bancos criados por versões anteriores. */
+function ensureColumn(table: string, column: string, definition: string) {
+  const cols = db.query<{ name: string }, []>(`PRAGMA table_info(${table})`).all();
+  if (!cols.some((c) => c.name === column)) {
+    db.exec(`ALTER TABLE ${table} ADD COLUMN ${column} ${definition}`);
+  }
+}
+ensureColumn("users", "is_bot", "INTEGER NOT NULL DEFAULT 0");
+
+// Conta oficial do bot (não faz login: o hash é inválido de propósito).
+db.query(
+  `INSERT OR IGNORE INTO users (id, username, display_name, email, password_hash, is_admin, is_bot, created_at)
+   VALUES (?, ?, ?, ?, ?, 0, 1, ?)`,
+).run(BOT_ID, "bot", "Soli Bot", "bot@soli.local", "!", 0);
 
 // Catálogo inicial de planos (pode ser alterado direto no banco).
 db.query(
@@ -115,7 +156,10 @@ db.query(
 ).run(
   "soli_plus",
   "Soli+",
-  "Uploads de até 25 MB, selo no perfil e apoio ao projeto por 30 dias.",
+  "Até 25 servidores, 200 cargos por servidor, uploads de 25 MB, selo no perfil e apoio ao projeto por 30 dias.",
   990,
   30,
+);
+db.query("UPDATE plans SET description = ? WHERE code = 'soli_plus'").run(
+  "Até 25 servidores, 200 cargos por servidor, uploads de 25 MB, selo no perfil e apoio ao projeto por 30 dias.",
 );

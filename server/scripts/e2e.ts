@@ -15,7 +15,7 @@ let tempDir: string | null = null;
 
 if (!BASE) {
   tempDir = mkdtempSync(join(tmpdir(), "soli-e2e-"));
-  const port = 8799;
+  const port = 20000 + Math.floor(Math.random() * 20000);
   BASE = `http://127.0.0.1:${port}`;
   serverProc = spawn(["bun", "src/index.ts"], {
     cwd: join(import.meta.dir, ".."),
@@ -23,6 +23,8 @@ if (!BASE) {
     stdout: "ignore",
     stderr: "ignore",
   });
+  // Garante que o servidor temporário morra mesmo se o teste falhar no meio.
+  process.on("exit", () => serverProc?.kill());
   for (let i = 0; i < 60; i++) {
     try {
       const r = await fetch(BASE + "/");
@@ -218,6 +220,67 @@ const cancel = await api("POST", `/admin/payments/${pay2.json.payment.id}/cancel
 check("admin cancela cobrança pendente", cancel.status === 200);
 const confirmCanceled = await api("POST", `/admin/payments/${pay2.json.payment.id}/confirm`, adminToken);
 check("não confirma cobrança cancelada", confirmCanceled.status === 409);
+
+// ---------------- Limites dos planos (servidores e cargos) ----------------
+const free = await api("POST", "/auth/register", undefined, {
+  username: `free${suffix}`,
+  email: `free${suffix}@soli.test`,
+  password: "senha-forte-123",
+});
+const freeToken = free.json.token as string;
+
+let freeGuilds = 0;
+for (let i = 0; i < 5; i++) {
+  const g = await api("POST", "/guilds", freeToken, { name: `G ${i}` });
+  if (g.status === 201) freeGuilds++;
+}
+check("plano gratuito cria até 5 servidores", freeGuilds === 5, freeGuilds);
+const sixth = await api("POST", "/guilds", freeToken, { name: "Sexta" });
+check("6º servidor bloqueado no plano gratuito", sixth.status === 403 && /Soli\+/.test(sixth.json.error ?? ""), sixth.json);
+
+const freePay = await api("POST", "/payments", freeToken, { planCode: "soli_plus" });
+await api("POST", `/admin/payments/${freePay.json.payment.id}/confirm`, adminToken);
+const sixthPlus = await api("POST", "/guilds", freeToken, { name: "Sexta" });
+check("Soli+ libera o 6º servidor", sixthPlus.status === 201, sixthPlus.json);
+
+// Cargos: admin (dono do servidor Soli) ainda está no plano gratuito
+const roleIds: string[] = [];
+for (let i = 0; i < 20; i++) {
+  const r = await api("POST", `/guilds/${guildId}/roles`, adminToken, { name: `Cargo ${i}`, color: "#ff8800" });
+  if (r.status === 201) roleIds.push(r.json.role.id);
+}
+check("plano gratuito cria até 20 cargos", roleIds.length === 20, roleIds.length);
+const role21 = await api("POST", `/guilds/${guildId}/roles`, adminToken, { name: "Cargo 21" });
+check("21º cargo bloqueado no plano gratuito", role21.status === 403 && /Soli\+/.test(role21.json.error ?? ""), role21.json);
+
+const adminPay = await api("POST", "/payments", adminToken, { planCode: "soli_plus" });
+const adminConfirm = await api("POST", `/admin/payments/${adminPay.json.payment.id}/confirm`, adminToken);
+check("admin assina Soli+", adminConfirm.status === 200, adminConfirm.json);
+const role21Plus = await api("POST", `/guilds/${guildId}/roles`, adminToken, { name: "Cargo 21" });
+check("Soli+ libera o 21º cargo", role21Plus.status === 201, role21Plus.json);
+
+const assign = await api("POST", `/guilds/${guildId}/members/${user.json.user.id}/roles`, adminToken, { roleId: roleIds[0] });
+check("atribui cargo ao membro", assign.status === 200 && assign.json.roles.length === 1 && assign.json.roles[0].name === "Cargo 0", assign.json);
+const detail = await api("GET", `/guilds/${guildId}`, userToken);
+const member = detail.json.guild.members.find((m: any) => m.id === user.json.user.id);
+check("detalhe traz cargos, cargo do membro e limite", detail.json.guild.roles.length === 21 && member.roles.length === 1 && detail.json.guild.roleLimit === 200, { roles: detail.json.guild.roles.length, roleLimit: detail.json.guild.roleLimit });
+const notOwner = await api("POST", `/guilds/${guildId}/roles`, userToken, { name: "Hack" });
+check("não-dono não cria cargo", notOwner.status === 403);
+const unassign = await api("DELETE", `/guilds/${guildId}/members/${user.json.user.id}/roles/${roleIds[0]}`, adminToken);
+check("remove cargo do membro", unassign.status === 200 && unassign.json.roles.length === 0, unassign.json);
+const delRole = await api("DELETE", `/roles/${roleIds[1]}`, adminToken);
+check("dono apaga cargo", delRole.status === 200);
+
+// ---------------- Soli Bot ----------------
+const botMsgs = await api("GET", `/channels/${channelId}/messages?limit=100`, adminToken);
+const botWelcome = botMsgs.json.messages.find((m: any) => m.author.isBot && m.content.includes("Boas-vindas"));
+check("Soli Bot dá boas-vindas no #geral", !!botWelcome, botMsgs.json.messages.map((m: any) => m.content.slice(0, 40)));
+const botPaid = botMsgs.json.messages.find((m: any) => m.author.isBot && m.content.includes("Pagamento confirmado"));
+check("Soli Bot avisa pagamento confirmado", !!botPaid);
+const delBot = await api("DELETE", `/messages/${botWelcome.id}`, adminToken);
+check("mensagem do bot não pode ser apagada", delBot.status === 403);
+const botLogin = await api("POST", "/auth/login", undefined, { login: "bot", password: "!" });
+check("conta do bot não faz login", botLogin.status === 401);
 
 sock.ws.close();
 serverProc?.kill();

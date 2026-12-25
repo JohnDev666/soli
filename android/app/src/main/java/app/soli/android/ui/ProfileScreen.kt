@@ -80,9 +80,17 @@ fun ProfileScreen(state: UiState, vm: AppViewModel) {
                     .padding(14.dp),
                 verticalArrangement = Arrangement.spacedBy(6.dp),
             ) {
-                Text("Benefícios ativos", fontWeight = FontWeight.SemiBold)
+                Text("Plano e benefícios", fontWeight = FontWeight.SemiBold)
                 if (state.entitlements.isEmpty()) {
-                    Text("Nenhum. Assine o Soli+ na aba Loja.", color = MaterialTheme.colorScheme.onSurfaceVariant)
+                    Text(
+                        text = "Plano gratuito: até 5 servidores e 20 cargos por servidor. Assine o Soli+ na aba Loja.",
+                        color = MaterialTheme.colorScheme.onSurfaceVariant,
+                    )
+                } else {
+                    Text(
+                        text = "Plano Soli+: até 25 servidores e 200 cargos por servidor.",
+                        color = MaterialTheme.colorScheme.onSurfaceVariant,
+                    )
                 }
                 state.entitlements.forEach { e ->
                     Row(verticalAlignment = Alignment.CenterVertically) {
@@ -126,7 +134,7 @@ fun ProfileScreen(state: UiState, vm: AppViewModel) {
             Text("Sair da conta")
         }
         Text(
-            text = "Soli 0.1.0 — app nativo Android • servidor local",
+            text = "Soli 0.2.0 — app nativo Android • servidor local",
             style = MaterialTheme.typography.labelSmall,
             color = MaterialTheme.colorScheme.onSurfaceVariant,
             modifier = Modifier.padding(top = 8.dp),

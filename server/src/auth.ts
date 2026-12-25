@@ -8,6 +8,7 @@ export interface UserRow {
   email: string;
   password_hash: string;
   is_admin: number;
+  is_bot: number;
   created_at: number;
 }
 
@@ -32,6 +33,7 @@ export function publicUser(u: UserRow) {
     username: u.username,
     displayName: u.display_name,
     isAdmin: !!u.is_admin,
+    isBot: !!u.is_bot,
     createdAt: u.created_at,
   };
 }

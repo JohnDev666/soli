@@ -80,6 +80,21 @@ fun StoreScreen(state: UiState, vm: AppViewModel) {
             }
         }
 
+        Card(colors = CardDefaults.cardColors(containerColor = MaterialTheme.colorScheme.surfaceVariant)) {
+            Column(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .padding(16.dp),
+                verticalArrangement = Arrangement.spacedBy(6.dp),
+            ) {
+                Text("Benefícios do Soli+", fontWeight = FontWeight.Bold)
+                BenefitLine("Até 25 servidores (grátis: 5)")
+                BenefitLine("Até 200 cargos por servidor (grátis: 20)")
+                BenefitLine("Uploads de até 25 MB (grátis: 8 MB)")
+                BenefitLine("Selo Soli+ no perfil")
+            }
+        }
+
         if (state.plans.isEmpty()) {
             Text("Carregando planos…", color = MaterialTheme.colorScheme.onSurfaceVariant)
         }
@@ -125,14 +140,28 @@ fun StoreScreen(state: UiState, vm: AppViewModel) {
         state.myPayments.forEach { p -> PaymentCard(p) }
 
         Text(
-            text = "Pagamento manual: depois de pagar o QR Code no app do banco (Caixa Tem), " +
-                "o administrador confere o extrato e confirma. A liberação chega na hora.",
+            text = "Pagamento manual: depois de pagar o QR Code no app do seu banco, " +
+                "o administrador confere o recebimento e confirma. A liberação chega na hora.",
             style = MaterialTheme.typography.bodySmall,
             color = MaterialTheme.colorScheme.onSurfaceVariant,
         )
     }
 
     state.activePayment?.let { payment -> PixDialog(payment, vm) }
+}
+
+@Composable
+private fun BenefitLine(text: String) {
+    Row(verticalAlignment = Alignment.CenterVertically) {
+        Icon(
+            Icons.Default.CheckCircle,
+            contentDescription = null,
+            tint = MaterialTheme.colorScheme.secondary,
+            modifier = Modifier.size(16.dp),
+        )
+        Spacer(Modifier.width(8.dp))
+        Text(text, style = MaterialTheme.typography.bodyMedium)
+    }
 }
 
 @Composable
@@ -180,7 +209,7 @@ private fun PixDialog(payment: Payment, vm: AppViewModel) {
                         )
                     }
                     Text(
-                        text = "1. Abra o Caixa Tem → Pix → Pagar com QR Code (ou Copia e Cola).\n" +
+                        text = "1. Abra o app do seu banco → Pix → Pagar com QR Code (ou Copia e Cola).\n" +
                             "2. Confira o valor e o recebedor.\n" +
                             "3. Toque em \"Já paguei\". O admin confere e libera na hora.",
                         style = MaterialTheme.typography.bodySmall,

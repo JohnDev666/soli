@@ -8,6 +8,24 @@ data class User(
     val username: String,
     val displayName: String,
     val isAdmin: Boolean = false,
+    val isBot: Boolean = false,
+)
+
+@Serializable
+data class Role(
+    val id: String,
+    val guildId: String,
+    val name: String,
+    val color: String = "#7C6CFF",
+    val position: Int = 0,
+)
+
+@Serializable
+data class Member(
+    val id: String,
+    val username: String,
+    val displayName: String,
+    val roles: List<Role> = emptyList(),
 )
 
 @Serializable
@@ -40,10 +58,18 @@ data class Guild(
     val name: String,
     val ownerId: String,
     val channels: List<Channel> = emptyList(),
-    val members: List<User> = emptyList(),
+    val members: List<Member> = emptyList(),
     val online: List<String> = emptyList(),
+    val roles: List<Role> = emptyList(),
+    val roleLimit: Int? = null,
     val inviteCode: String? = null,
 )
+
+@Serializable
+data class RoleResponse(val role: Role, val roleLimit: Int? = null)
+
+@Serializable
+data class MemberRolesResponse(val roles: List<Role> = emptyList())
 
 @Serializable
 data class GuildsResponse(val guilds: List<Guild>)
@@ -64,7 +90,12 @@ data class InvitePreview(val guild: InviteGuild)
 data class InviteCodeResponse(val code: String)
 
 @Serializable
-data class Author(val id: String, val username: String, val displayName: String)
+data class Author(
+    val id: String,
+    val username: String,
+    val displayName: String,
+    val isBot: Boolean = false,
+)
 
 @Serializable
 data class Message(

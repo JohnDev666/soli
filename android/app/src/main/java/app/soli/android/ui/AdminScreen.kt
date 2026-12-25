@@ -54,7 +54,7 @@ fun AdminScreen(state: UiState, vm: AppViewModel) {
             }
         }
         Text(
-            text = "Confira o valor e o txid no extrato do Caixa Tem antes de confirmar. " +
+            text = "Confira o valor e o txid no extrato ou comprovante do Pix no app do seu banco antes de confirmar. " +
                 "A confirmação libera o benefício na hora e não pode ser desfeita.",
             style = MaterialTheme.typography.bodySmall,
             color = MaterialTheme.colorScheme.onSurfaceVariant,

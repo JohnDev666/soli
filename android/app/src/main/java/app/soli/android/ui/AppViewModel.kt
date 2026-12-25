@@ -287,6 +287,81 @@ class AppViewModel(app: Application) : AndroidViewModel(app) {
         _state.update { it.copy(inviteCode = null) }
     }
 
+    // --------------------------------- Cargos -------------------------------
+
+    fun createRole(name: String, color: String) {
+        val guildId = _state.value.selectedGuildId ?: return
+        if (name.isBlank()) return
+        viewModelScope.launch {
+            try {
+                val res = api.createRole(guildId, name.trim(), color)
+                _state.update { s ->
+                    s.copy(
+                        guilds = s.guilds.map { g ->
+                            if (g.id == guildId && g.roles.none { it.id == res.role.id }) {
+                                g.copy(roles = g.roles + res.role, roleLimit = res.roleLimit ?: g.roleLimit)
+                            } else g
+                        },
+                        toast = "Cargo \"${res.role.name}\" criado",
+                    )
+                }
+            } catch (e: Exception) {
+                showError(e)
+            }
+        }
+    }
+
+    fun deleteRole(roleId: String) {
+        val guildId = _state.value.selectedGuildId ?: return
+        viewModelScope.launch {
+            try {
+                api.deleteRole(roleId)
+                _state.update { s ->
+                    s.copy(
+                        guilds = s.guilds.map { g ->
+                            if (g.id == guildId) {
+                                g.copy(
+                                    roles = g.roles.filterNot { it.id == roleId },
+                                    members = g.members.map { m ->
+                                        m.copy(roles = m.roles.filterNot { it.id == roleId })
+                                    },
+                                )
+                            } else g
+                        },
+                        toast = "Cargo apagado",
+                    )
+                }
+            } catch (e: Exception) {
+                showError(e)
+            }
+        }
+    }
+
+    fun toggleMemberRole(userId: String, roleId: String, assign: Boolean) {
+        val guildId = _state.value.selectedGuildId ?: return
+        viewModelScope.launch {
+            try {
+                val res = if (assign) api.assignRole(guildId, userId, roleId)
+                else api.removeRole(guildId, userId, roleId)
+                _state.update { s ->
+                    s.copy(
+                        guilds = s.guilds.map { g ->
+                            if (g.id == guildId) {
+                                g.copy(
+                                    members = g.members.map { m ->
+                                        if (m.id == userId) m.copy(roles = res.roles) else m
+                                    },
+                                )
+                            } else g
+                        },
+                    )
+                }
+            } catch (e: Exception) {
+                showError(e)
+            }
+        }
+    }
+
     // ------------------------------- Mensagens ------------------------------
 
     fun selectChannel(id: String) {
@@ -533,7 +608,7 @@ class AppViewModel(app: Application) : AndroidViewModel(app) {
                 }
             }
 
-            "member.join", "member.leave" -> {
+            "member.join", "member.leave", "member.update", "role.create", "role.delete" -> {
                 val guildId = (event.data as? JsonObject)?.get("guildId")?.jsonPrimitive?.contentOrNull
                 if (guildId != null && guildId == _state.value.selectedGuildId) refreshSelectedGuild()
             }
