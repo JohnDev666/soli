@@ -122,7 +122,8 @@ Pré-requisitos (já instalados neste Termux): `openjdk-21`, `aapt2`, Android SD
 - Servidores, canais de texto, convites, membros online
 - Mensagens em tempo real, histórico com paginação, apagar mensagem, indicador de "digitando…"
 - **Cargos** com cor, atribuição a membros e limites por plano
-- **Amigos** (busca por @usuário, pedidos, aceitar/recusar/cancelar, desfazer) e **DMs** em tempo real com imagens e “digitando…”
+- **Amigos** (busca por @usuário, pedidos, aceitar/recusar/cancelar, desfazer) e **DMs** em tempo real com imagens e “digitando…”. Na tela de Amigos há abas internas **Conversas / Amigos / Pedidos** com contadores
+- **Visual e experiência (0.5.0)**: tema **claro, escuro ou seguir o sistema** (Perfil → Aparência), cores/tipografia/formas próprias, splash com a marca, mensagens agrupadas por autor com separadores de data (Hoje/Ontem), avatar e balões com degradê, envio otimista (“enviando…” / “falhou — toque para tentar de novo”), segurar mensagem para copiar/apagar, tocar na imagem para ampliar, prévia do anexo antes de enviar, indicador “digitando…” animado, botão de ir para o fim, estados vazios e skeletons, confirmação antes de ações destrutivas e feedback “Copiado!”
 - Upload de imagens (PNG/JPG/GIF/WEBP; 8 MB, ou 25 MB para assinantes Soli+)
 - Loja com plano **Soli+ (R$ 9,90 / 30 dias)**, cobrança Pix manual, painel admin
 - **Soli Bot** com boas-vindas, confirmação de pagamento e lembretes de renovação/expiração

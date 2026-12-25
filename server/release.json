@@ -1,8 +1,21 @@
 {
-  "version": "0.4.0",
-  "versionCode": 4,
-  "apk": "soli-0.4.0.apk",
+  "version": "0.5.0",
+  "versionCode": 5,
+  "apk": "soli-0.5.0.apk",
   "notes": [
+    {
+      "version": "0.5.0",
+      "date": "25/12/2026",
+      "items": [
+        "Visual novo: tema claro, escuro e \"seguir sistema\" (escolha em Perfil → Aparência), tipografia e cores mais caprichadas e splash com a marca.",
+        "Chat: mensagens agrupadas por autor, separadores de data (Hoje/Ontem), avatar, balões com degradê próprio e horário.",
+        "Envio otimista: a mensagem aparece na hora como \"enviando…\" e, se falhar, é só tocar para tentar de novo.",
+        "Segure uma mensagem para copiar o texto ou apagar; toque em uma imagem para ampliar em tela cheia.",
+        "Anexo com prévia da imagem antes de enviar, indicador de \"digitando…\" animado e botão de ir para o fim da conversa.",
+        "Amigos: abas Conversas / Amigos / Pedidos, cards novos e mesmo visual de conversa nas DMs.",
+        "Soli+, Perfil, Admin e Login com cards consistentes, estados vazios, confirmação antes de apagar/confirmar/sair e cópia do Pix com \"Copiado!\"."
+      ]
+    },
     {
       "version": "0.4.0",
       "date": "25/12/2026",

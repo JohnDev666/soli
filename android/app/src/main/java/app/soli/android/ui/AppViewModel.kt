@@ -12,6 +12,7 @@ import app.soli.android.BuildConfig
 import app.soli.android.data.Api
 import app.soli.android.data.ApiException
 import app.soli.android.data.AppVersion
+import app.soli.android.data.Author
 import app.soli.android.data.Channel
 import app.soli.android.data.DEFAULT_BASE_URL
 import app.soli.android.data.DmConversation
@@ -47,6 +48,8 @@ import java.security.MessageDigest
 data class UiState(
     val booting: Boolean = true,
     val baseUrl: String = DEFAULT_BASE_URL,
+    /** "system", "dark" ou "light" (salvo no DataStore). */
+    val themeMode: String = "system",
     val token: String? = null,
     val user: User? = null,
     val entitlements: List<Entitlement> = emptyList(),
@@ -108,7 +111,7 @@ class AppViewModel(app: Application) : AndroidViewModel(app) {
     init {
         viewModelScope.launch {
             val saved = store.load()
-            _state.update { it.copy(baseUrl = saved.baseUrl) }
+            _state.update { it.copy(baseUrl = saved.baseUrl, themeMode = saved.themeMode) }
             api.configure(saved.baseUrl, saved.token)
             if (saved.token != null) {
                 try {
@@ -192,8 +195,19 @@ class AppViewModel(app: Application) : AndroidViewModel(app) {
             gateway.disconnect()
             store.clearToken()
             api.configure(_state.value.baseUrl, null)
-            _state.value = UiState(baseUrl = _state.value.baseUrl, booting = false)
+            _state.value = UiState(
+                baseUrl = _state.value.baseUrl,
+                themeMode = _state.value.themeMode,
+                booting = false,
+            )
         }
+    }
+
+    /** "system", "dark" ou "light": aplica na hora e guarda para as próximas aberturas. */
+    fun setThemeMode(mode: String) {
+        if (mode != "system" && mode != "dark" && mode != "light") return
+        _state.update { it.copy(themeMode = mode) }
+        viewModelScope.launch { runCatching { store.saveThemeMode(mode) } }
     }
 
     private suspend fun afterLogin() {
@@ -458,17 +472,57 @@ class AppViewModel(app: Application) : AndroidViewModel(app) {
         }
     }
 
+    private fun nextLocalId(): String =
+        "local-${System.currentTimeMillis()}-${(1000..9999).random()}"
+
+    /**
+     * Envia com eco local (a mensagem aparece na hora como "enviando…").
+     * Se falhar, fica marcada como "falhou" e pode ser reenviada tocando nela.
+     */
     fun sendMessage(text: String, image: Pair<ByteArray, String>?) {
-        val channelId = _state.value.selectedChannelId ?: return
+        val s = _state.value
+        val channelId = s.selectedChannelId ?: return
+        val me = s.user ?: return
         if (text.isBlank() && image == null) return
+        val localId = nextLocalId()
+        val echo = Message(
+            id = localId,
+            channelId = channelId,
+            author = Author(id = me.id, username = me.username, displayName = me.displayName),
+            content = text,
+            createdAt = System.currentTimeMillis(),
+            pending = true,
+            localImage = image?.first,
+            localImageMime = image?.second,
+        )
+        _state.update { st ->
+            if (st.selectedChannelId == channelId) st.copy(messages = st.messages + echo) else st
+        }
         viewModelScope.launch {
             try {
                 val attachmentUrl = image?.let { uploadImage(it) }
                 val res = api.sendMessage(channelId, text, attachmentUrl)
+                _state.update { st -> st.copy(messages = st.messages.filterNot { it.id == localId }) }
                 appendMessage(res.message)
             } catch (e: Exception) {
+                _state.update { st ->
+                    st.copy(
+                        messages = st.messages.map {
+                            if (it.id == localId) it.copy(pending = false, failed = true) else it
+                        },
+                    )
+                }
                 showError(e)
             }
+        }
+    }
+
+    fun retryMessage(id: String) {
+        val msg = _state.value.messages.firstOrNull { it.id == id } ?: return
+        if (!msg.failed) return
+        _state.update { st -> st.copy(messages = st.messages.filterNot { it.id == id }) }
+        if (_state.value.selectedChannelId == msg.channelId) {
+            sendMessage(msg.content, msg.localImage?.let { it to (msg.localImageMime ?: "image/jpeg") })
         }
     }
 
@@ -503,6 +557,7 @@ class AppViewModel(app: Application) : AndroidViewModel(app) {
             when {
                 s.messages.any { it.id == msg.id } -> s
                 msg.channelId == s.selectedChannelId -> s.copy(messages = s.messages + msg)
+                msg.author.id == s.user?.id -> s
                 else -> s.copy(unread = s.unread + (msg.channelId to ((s.unread[msg.channelId] ?: 0) + 1)))
             }
         }
@@ -699,15 +754,49 @@ class AppViewModel(app: Application) : AndroidViewModel(app) {
     }
 
     fun sendDm(dmId: String, text: String, image: Pair<ByteArray, String>?) {
+        val s = _state.value
+        val me = s.user ?: return
         if (text.isBlank() && image == null) return
+        val localId = nextLocalId()
+        val echo = DmMessage(
+            id = localId,
+            dmId = dmId,
+            author = Author(id = me.id, username = me.username, displayName = me.displayName),
+            content = text,
+            createdAt = System.currentTimeMillis(),
+            pending = true,
+            localImage = image?.first,
+            localImageMime = image?.second,
+        )
+        _state.update { st ->
+            if (st.openDmId == dmId) st.copy(dmMessages = st.dmMessages + echo) else st
+        }
         viewModelScope.launch {
             try {
                 val attachmentUrl = image?.let { uploadImage(it) }
                 val res = api.sendDmMessage(dmId, text, attachmentUrl)
+                _state.update { st -> st.copy(dmMessages = st.dmMessages.filterNot { it.id == localId }) }
                 appendDmMessage(res.message)
             } catch (e: Exception) {
+                _state.update { st ->
+                    st.copy(
+                        dmMessages = st.dmMessages.map {
+                            if (it.id == localId) it.copy(pending = false, failed = true) else it
+                        },
+                    )
+                }
                 showError(e)
             }
+        }
+    }
+
+    fun retryDmMessage(id: String) {
+        val s = _state.value
+        val msg = s.dmMessages.firstOrNull { it.id == id } ?: return
+        if (!msg.failed) return
+        _state.update { st -> st.copy(dmMessages = st.dmMessages.filterNot { it.id == id }) }
+        if (_state.value.openDmId == msg.dmId) {
+            sendDm(msg.dmId, msg.content, msg.localImage?.let { it to (msg.localImageMime ?: "image/jpeg") })
         }
     }
 

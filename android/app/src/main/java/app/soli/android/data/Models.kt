@@ -1,6 +1,7 @@
 package app.soli.android.data
 
 import kotlinx.serialization.Serializable
+import kotlinx.serialization.Transient
 
 @Serializable
 data class User(
@@ -106,6 +107,11 @@ data class Message(
     val attachmentUrl: String? = null,
     val createdAt: Long,
     val editedAt: Long? = null,
+    // Campos só do app (envio otimista): não vêm do servidor.
+    @Transient val pending: Boolean = false,
+    @Transient val failed: Boolean = false,
+    @Transient val localImage: ByteArray? = null,
+    @Transient val localImageMime: String? = null,
 )
 
 @Serializable
@@ -216,6 +222,11 @@ data class DmMessage(
     val attachmentUrl: String? = null,
     val createdAt: Long,
     val editedAt: Long? = null,
+    // Campos só do app (envio otimista): não vêm do servidor.
+    @Transient val pending: Boolean = false,
+    @Transient val failed: Boolean = false,
+    @Transient val localImage: ByteArray? = null,
+    @Transient val localImageMime: String? = null,
 )
 
 @Serializable
