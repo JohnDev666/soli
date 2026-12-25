@@ -1,0 +1,612 @@
+package app.soli.android.ui
+
+import android.app.Application
+import androidx.lifecycle.AndroidViewModel
+import androidx.lifecycle.viewModelScope
+import androidx.lifecycle.viewmodel.initializer
+import androidx.lifecycle.viewmodel.viewModelFactory
+import app.soli.android.data.Api
+import app.soli.android.data.ApiException
+import app.soli.android.data.Channel
+import app.soli.android.data.DEFAULT_BASE_URL
+import app.soli.android.data.Entitlement
+import app.soli.android.data.Gateway
+import app.soli.android.data.GatewayEvent
+import app.soli.android.data.Guild
+import app.soli.android.data.Message
+import app.soli.android.data.Payment
+import app.soli.android.data.Plan
+import app.soli.android.data.SessionStore
+import app.soli.android.data.User
+import kotlinx.coroutines.Job
+import kotlinx.coroutines.delay
+import kotlinx.coroutines.flow.MutableStateFlow
+import kotlinx.coroutines.flow.StateFlow
+import kotlinx.coroutines.flow.asStateFlow
+import kotlinx.coroutines.flow.update
+import kotlinx.coroutines.launch
+import kotlinx.serialization.json.Json
+import kotlinx.serialization.json.JsonObject
+import kotlinx.serialization.json.contentOrNull
+import kotlinx.serialization.json.decodeFromJsonElement
+import kotlinx.serialization.json.jsonPrimitive
+import java.io.IOException
+
+data class UiState(
+    val booting: Boolean = true,
+    val baseUrl: String = DEFAULT_BASE_URL,
+    val token: String? = null,
+    val user: User? = null,
+    val entitlements: List<Entitlement> = emptyList(),
+    val guilds: List<Guild> = emptyList(),
+    val selectedGuildId: String? = null,
+    val selectedChannelId: String? = null,
+    val messages: List<Message> = emptyList(),
+    val loadingMessages: Boolean = false,
+    val hasMoreMessages: Boolean = true,
+    val typingUsers: List<String> = emptyList(),
+    val unread: Map<String, Int> = emptyMap(),
+    val plans: List<Plan> = emptyList(),
+    val myPayments: List<Payment> = emptyList(),
+    val adminPayments: List<Payment> = emptyList(),
+    val activePayment: Payment? = null,
+    val inviteCode: String? = null,
+    val connected: Boolean = false,
+    val loading: Boolean = false,
+    val error: String? = null,
+    val toast: String? = null,
+)
+
+class AppViewModel(app: Application) : AndroidViewModel(app) {
+    private val store = SessionStore(app)
+    private val api = Api()
+    private val gateway = Gateway(api)
+    private val json = Json { ignoreUnknownKeys = true }
+    private val typingJobs = mutableMapOf<String, Job>()
+
+    private val _state = MutableStateFlow(UiState())
+    val state: StateFlow<UiState> = _state.asStateFlow()
+
+    init {
+        viewModelScope.launch {
+            val saved = store.load()
+            _state.update { it.copy(baseUrl = saved.baseUrl) }
+            api.configure(saved.baseUrl, saved.token)
+            if (saved.token != null) {
+                try {
+                    val me = api.me()
+                    _state.update {
+                        it.copy(
+                            token = saved.token,
+                            user = me.user,
+                            entitlements = me.entitlements,
+                            booting = false,
+                        )
+                    }
+                    afterLogin()
+                } catch (e: Exception) {
+                    if (e is ApiException && e.status == 401) store.clearToken()
+                    _state.update { it.copy(booting = false, token = null, user = null) }
+                }
+            } else {
+                _state.update { it.copy(booting = false) }
+            }
+        }
+        viewModelScope.launch {
+            gateway.events.collect { handleEvent(it) }
+        }
+        viewModelScope.launch {
+            gateway.connected.collect { c -> _state.update { it.copy(connected = c) } }
+        }
+    }
+
+    // ----------------------------- Autenticação -----------------------------
+
+    fun login(login: String, password: String, baseUrl: String) {
+        if (login.isBlank() || password.isBlank()) {
+            _state.update { it.copy(error = "Preencha usuário e senha") }
+            return
+        }
+        viewModelScope.launch {
+            _state.update { it.copy(loading = true, error = null) }
+            try {
+                val url = normalizeBaseUrl(baseUrl)
+                api.configure(url, null)
+                val res = api.login(login, password)
+                api.configure(url, res.token)
+                store.save(url, res.token)
+                _state.update {
+                    it.copy(loading = false, baseUrl = url, token = res.token, user = res.user)
+                }
+                afterLogin()
+            } catch (e: Exception) {
+                _state.update { it.copy(loading = false, error = friendly(e)) }
+            }
+        }
+    }
+
+    fun register(username: String, email: String, password: String, displayName: String?, baseUrl: String) {
+        if (username.isBlank() || email.isBlank() || password.isBlank()) {
+            _state.update { it.copy(error = "Preencha usuário, e-mail e senha") }
+            return
+        }
+        viewModelScope.launch {
+            _state.update { it.copy(loading = true, error = null) }
+            try {
+                val url = normalizeBaseUrl(baseUrl)
+                api.configure(url, null)
+                val res = api.register(username, email, password, displayName)
+                api.configure(url, res.token)
+                store.save(url, res.token)
+                _state.update {
+                    it.copy(loading = false, baseUrl = url, token = res.token, user = res.user)
+                }
+                afterLogin()
+            } catch (e: Exception) {
+                _state.update { it.copy(loading = false, error = friendly(e)) }
+            }
+        }
+    }
+
+    fun logout() {
+        viewModelScope.launch {
+            runCatching { api.logout() }
+            gateway.disconnect()
+            store.clearToken()
+            api.configure(_state.value.baseUrl, null)
+            _state.value = UiState(baseUrl = _state.value.baseUrl, booting = false)
+        }
+    }
+
+    private suspend fun afterLogin() {
+        gateway.connect()
+        try {
+            val me = api.me()
+            _state.update { it.copy(user = me.user, entitlements = me.entitlements) }
+            loadGuilds()
+        } catch (e: Exception) {
+            showError(e)
+        }
+    }
+
+    // ------------------------------- Servidores -----------------------------
+
+    private suspend fun loadGuilds() {
+        val res = api.guilds()
+        _state.update { it.copy(guilds = res.guilds) }
+        val current = _state.value.selectedGuildId
+        if (current == null || res.guilds.none { it.id == current }) {
+            res.guilds.firstOrNull()?.let { selectGuild(it.id) }
+        }
+    }
+
+    fun selectGuild(id: String) {
+        viewModelScope.launch {
+            _state.update {
+                it.copy(
+                    selectedGuildId = id,
+                    selectedChannelId = null,
+                    messages = emptyList(),
+                    typingUsers = emptyList(),
+                )
+            }
+            try {
+                val res = api.guild(id)
+                _state.update { s ->
+                    s.copy(guilds = s.guilds.map { if (it.id == id) res.guild else it })
+                }
+                res.guild.channels.firstOrNull()?.let { selectChannel(it.id) }
+            } catch (e: Exception) {
+                showError(e)
+            }
+        }
+    }
+
+    private fun refreshSelectedGuild() {
+        val id = _state.value.selectedGuildId ?: return
+        viewModelScope.launch {
+            runCatching { api.guild(id) }.getOrNull()?.let { res ->
+                _state.update { s ->
+                    s.copy(guilds = s.guilds.map { if (it.id == id) res.guild else it })
+                }
+            }
+        }
+    }
+
+    fun createGuild(name: String) {
+        if (name.isBlank()) return
+        viewModelScope.launch {
+            try {
+                val g = api.createGuild(name.trim()).guild
+                _state.update {
+                    it.copy(
+                        guilds = it.guilds + g,
+                        toast = "Servidor criado! Convite: ${g.inviteCode ?: "-"}",
+                    )
+                }
+                selectGuild(g.id)
+            } catch (e: Exception) {
+                showError(e)
+            }
+        }
+    }
+
+    fun joinInvite(code: String) {
+        val c = code.trim().lowercase().substringAfterLast("/")
+        if (c.isBlank()) return
+        viewModelScope.launch {
+            try {
+                val g = api.joinInvite(c).guild
+                _state.update { s ->
+                    s.copy(
+                        guilds = if (s.guilds.any { it.id == g.id }) s.guilds else s.guilds + g,
+                        toast = "Você entrou em ${g.name}",
+                    )
+                }
+                selectGuild(g.id)
+            } catch (e: Exception) {
+                showError(e)
+            }
+        }
+    }
+
+    fun createChannel(name: String) {
+        val guildId = _state.value.selectedGuildId ?: return
+        if (name.isBlank()) return
+        viewModelScope.launch {
+            try {
+                val ch = api.createChannel(guildId, name.trim()).channel
+                _state.update { s ->
+                    s.copy(
+                        guilds = s.guilds.map { g ->
+                            if (g.id == guildId && g.channels.none { it.id == ch.id }) {
+                                g.copy(channels = g.channels + ch)
+                            } else g
+                        },
+                        toast = "Canal #${ch.name} criado",
+                    )
+                }
+            } catch (e: Exception) {
+                showError(e)
+            }
+        }
+    }
+
+    fun createInvite() {
+        val guildId = _state.value.selectedGuildId ?: return
+        viewModelScope.launch {
+            try {
+                _state.update { it.copy(inviteCode = api.createInvite(guildId).code) }
+            } catch (e: Exception) {
+                showError(e)
+            }
+        }
+    }
+
+    fun clearInviteCode() {
+        _state.update { it.copy(inviteCode = null) }
+    }
+
+    // ------------------------------- Mensagens ------------------------------
+
+    fun selectChannel(id: String) {
+        _state.update {
+            it.copy(
+                selectedChannelId = id,
+                messages = emptyList(),
+                hasMoreMessages = true,
+                typingUsers = emptyList(),
+                unread = it.unread - id,
+            )
+        }
+        viewModelScope.launch {
+            _state.update { it.copy(loadingMessages = true) }
+            try {
+                val res = api.messages(id, limit = 50)
+                if (_state.value.selectedChannelId == id) {
+                    _state.update {
+                        it.copy(
+                            messages = res.messages,
+                            hasMoreMessages = res.messages.size >= 50,
+                            loadingMessages = false,
+                        )
+                    }
+                }
+            } catch (e: Exception) {
+                _state.update { it.copy(loadingMessages = false) }
+                showError(e)
+            }
+        }
+    }
+
+    fun loadOlderMessages() {
+        val s = _state.value
+        val channelId = s.selectedChannelId ?: return
+        val oldest = s.messages.firstOrNull()?.id ?: return
+        if (s.loadingMessages || !s.hasMoreMessages) return
+        viewModelScope.launch {
+            _state.update { it.copy(loadingMessages = true) }
+            try {
+                val res = api.messages(channelId, before = oldest, limit = 50)
+                _state.update { st ->
+                    if (st.selectedChannelId != channelId) st
+                    else st.copy(
+                        messages = res.messages + st.messages,
+                        hasMoreMessages = res.messages.size >= 50,
+                        loadingMessages = false,
+                    )
+                }
+            } catch (e: Exception) {
+                _state.update { it.copy(loadingMessages = false) }
+                showError(e)
+            }
+        }
+    }
+
+    fun sendMessage(text: String, image: Pair<ByteArray, String>?) {
+        val channelId = _state.value.selectedChannelId ?: return
+        if (text.isBlank() && image == null) return
+        viewModelScope.launch {
+            try {
+                var attachmentUrl: String? = null
+                if (image != null) {
+                    val ext = when (image.second) {
+                        "image/png" -> "png"
+                        "image/gif" -> "gif"
+                        "image/webp" -> "webp"
+                        else -> "jpg"
+                    }
+                    attachmentUrl = api.upload(image.first, image.second, "foto.$ext").url
+                }
+                val res = api.sendMessage(channelId, text, attachmentUrl)
+                appendMessage(res.message)
+            } catch (e: Exception) {
+                showError(e)
+            }
+        }
+    }
+
+    fun deleteMessage(id: String) {
+        viewModelScope.launch {
+            try {
+                api.deleteMessage(id)
+                _state.update { s -> s.copy(messages = s.messages.filterNot { it.id == id }) }
+            } catch (e: Exception) {
+                showError(e)
+            }
+        }
+    }
+
+    fun sendTyping() {
+        val channelId = _state.value.selectedChannelId ?: return
+        gateway.sendTyping(channelId)
+    }
+
+    private fun appendMessage(msg: Message) {
+        _state.update { s ->
+            when {
+                s.messages.any { it.id == msg.id } -> s
+                msg.channelId == s.selectedChannelId -> s.copy(messages = s.messages + msg)
+                else -> s.copy(unread = s.unread + (msg.channelId to ((s.unread[msg.channelId] ?: 0) + 1)))
+            }
+        }
+    }
+
+    // --------------------------------- Loja / Pix ---------------------------
+
+    fun loadStore() {
+        viewModelScope.launch {
+            try {
+                val plans = api.plans().plans
+                val mine = api.myPayments().payments
+                val ent = api.entitlements().entitlements
+                _state.update { it.copy(plans = plans, myPayments = mine, entitlements = ent) }
+            } catch (e: Exception) {
+                showError(e)
+            }
+        }
+    }
+
+    fun startPayment(planCode: String) {
+        viewModelScope.launch {
+            _state.update { it.copy(loading = true) }
+            try {
+                val p = api.createPayment(planCode).payment
+                _state.update { s ->
+                    s.copy(
+                        loading = false,
+                        activePayment = p,
+                        myPayments = listOf(p) + s.myPayments.filterNot { it.id == p.id },
+                    )
+                }
+            } catch (e: Exception) {
+                _state.update { it.copy(loading = false) }
+                showError(e)
+            }
+        }
+    }
+
+    fun refreshActivePayment() {
+        val id = _state.value.activePayment?.id ?: return
+        viewModelScope.launch {
+            try {
+                val mine = api.myPayments().payments
+                val fresh = mine.firstOrNull { it.id == id }
+                _state.update { s ->
+                    s.copy(
+                        myPayments = mine,
+                        activePayment = if (fresh != null && s.activePayment?.id == id) {
+                            s.activePayment.copy(status = fresh.status, paidAt = fresh.paidAt)
+                        } else s.activePayment,
+                        toast = if (fresh?.status == "pending") {
+                            "Ainda aguardando confirmação do administrador."
+                        } else s.toast,
+                    )
+                }
+                if (fresh?.status == "paid") {
+                    val me = api.me()
+                    _state.update { it.copy(entitlements = me.entitlements) }
+                }
+            } catch (e: Exception) {
+                showError(e)
+            }
+        }
+    }
+
+    fun dismissPayment() {
+        _state.update { it.copy(activePayment = null) }
+    }
+
+    // --------------------------------- Admin --------------------------------
+
+    fun loadAdmin() {
+        viewModelScope.launch {
+            try {
+                _state.update { it.copy(adminPayments = api.adminPayments().payments) }
+            } catch (e: Exception) {
+                showError(e)
+            }
+        }
+    }
+
+    fun confirmPayment(id: String) {
+        viewModelScope.launch {
+            try {
+                val res = api.confirmPayment(id)
+                _state.update { s ->
+                    s.copy(
+                        adminPayments = s.adminPayments.map {
+                            if (it.id == id) it.copy(status = res.payment.status, paidAt = res.payment.paidAt) else it
+                        },
+                        toast = if (res.alreadyPaid) "Esse pagamento já tinha sido confirmado."
+                        else "Pagamento confirmado e benefício liberado!",
+                    )
+                }
+                loadAdmin()
+            } catch (e: Exception) {
+                showError(e)
+            }
+        }
+    }
+
+    fun cancelPayment(id: String) {
+        viewModelScope.launch {
+            try {
+                api.cancelPayment(id)
+                _state.update { s ->
+                    s.copy(
+                        adminPayments = s.adminPayments.map { if (it.id == id) it.copy(status = "canceled") else it },
+                        toast = "Cobrança cancelada.",
+                    )
+                }
+                loadAdmin()
+            } catch (e: Exception) {
+                showError(e)
+            }
+        }
+    }
+
+    // ------------------------------- Gateway --------------------------------
+
+    private fun handleEvent(event: GatewayEvent) {
+        when (event.type) {
+            "message.create" -> {
+                runCatching { json.decodeFromJsonElement<Message>(event.data) }
+                    .getOrNull()?.let { appendMessage(it) }
+            }
+
+            "message.delete" -> {
+                val id = (event.data as? JsonObject)?.get("id")?.jsonPrimitive?.contentOrNull ?: return
+                _state.update { s -> s.copy(messages = s.messages.filterNot { it.id == id }) }
+            }
+
+            "channel.create" -> {
+                val ch = runCatching { json.decodeFromJsonElement<Channel>(event.data) }.getOrNull() ?: return
+                _state.update { s ->
+                    s.copy(
+                        guilds = s.guilds.map { g ->
+                            if (g.id == ch.guildId && g.channels.none { it.id == ch.id }) {
+                                g.copy(channels = g.channels + ch)
+                            } else g
+                        },
+                    )
+                }
+            }
+
+            "member.join", "member.leave" -> {
+                val guildId = (event.data as? JsonObject)?.get("guildId")?.jsonPrimitive?.contentOrNull
+                if (guildId != null && guildId == _state.value.selectedGuildId) refreshSelectedGuild()
+            }
+
+            "typing.start" -> {
+                val obj = event.data as? JsonObject ?: return
+                val channelId = obj["channelId"]?.jsonPrimitive?.contentOrNull ?: return
+                val userId = obj["userId"]?.jsonPrimitive?.contentOrNull ?: return
+                val s = _state.value
+                if (channelId != s.selectedChannelId || userId == s.user?.id) return
+                val name = s.guilds.firstOrNull { it.id == s.selectedGuildId }
+                    ?.members?.firstOrNull { it.id == userId }?.displayName ?: "Alguém"
+                _state.update { it.copy(typingUsers = (it.typingUsers - name) + name) }
+                typingJobs[name]?.cancel()
+                typingJobs[name] = viewModelScope.launch {
+                    delay(4000)
+                    _state.update { it.copy(typingUsers = it.typingUsers - name) }
+                }
+            }
+
+            "payment.update" -> {
+                val p = runCatching { json.decodeFromJsonElement<Payment>(event.data) }.getOrNull() ?: return
+                _state.update { s ->
+                    s.copy(
+                        myPayments = s.myPayments.map {
+                            if (it.id == p.id) it.copy(status = p.status, paidAt = p.paidAt) else it
+                        },
+                        activePayment = if (s.activePayment?.id == p.id) {
+                            s.activePayment.copy(status = p.status, paidAt = p.paidAt)
+                        } else s.activePayment,
+                        toast = if (p.status == "paid") "Pagamento confirmado! Benefício liberado." else s.toast,
+                    )
+                }
+                if (p.status == "paid") {
+                    viewModelScope.launch {
+                        runCatching { api.me() }.getOrNull()?.let { me ->
+                            _state.update { it.copy(entitlements = me.entitlements) }
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    // -------------------------------- Utilidades ----------------------------
+
+    fun clearError() {
+        _state.update { it.copy(error = null) }
+    }
+
+    fun clearToast() {
+        _state.update { it.copy(toast = null) }
+    }
+
+    private fun showError(e: Throwable) {
+        _state.update { it.copy(error = friendly(e)) }
+    }
+
+    private fun friendly(e: Throwable): String = when (e) {
+        is ApiException -> e.message ?: "Erro ${e.status}"
+        is IOException -> "Não foi possível conectar ao servidor. Ele está rodando?"
+        else -> e.message ?: "Erro inesperado"
+    }
+
+    private fun normalizeBaseUrl(raw: String): String {
+        var url = raw.trim().ifEmpty { DEFAULT_BASE_URL }
+        if (!url.startsWith("http://") && !url.startsWith("https://")) url = "http://$url"
+        return url.trimEnd('/')
+    }
+
+    companion object {
+        fun factory(app: Application) = viewModelFactory {
+            initializer { AppViewModel(app) }
+        }
+    }
+}

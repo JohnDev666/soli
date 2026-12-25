@@ -1,0 +1,133 @@
+package app.soli.android.data
+
+import kotlinx.serialization.Serializable
+
+@Serializable
+data class User(
+    val id: String,
+    val username: String,
+    val displayName: String,
+    val isAdmin: Boolean = false,
+)
+
+@Serializable
+data class AuthResponse(val token: String, val user: User)
+
+@Serializable
+data class Entitlement(
+    val id: String,
+    val planCode: String,
+    val planName: String,
+    val startsAt: Long,
+    val endsAt: Long,
+)
+
+@Serializable
+data class MeResponse(val user: User, val entitlements: List<Entitlement> = emptyList())
+
+@Serializable
+data class Channel(
+    val id: String,
+    val guildId: String,
+    val name: String,
+    val type: String = "text",
+    val position: Int = 0,
+)
+
+@Serializable
+data class Guild(
+    val id: String,
+    val name: String,
+    val ownerId: String,
+    val channels: List<Channel> = emptyList(),
+    val members: List<User> = emptyList(),
+    val online: List<String> = emptyList(),
+    val inviteCode: String? = null,
+)
+
+@Serializable
+data class GuildsResponse(val guilds: List<Guild>)
+
+@Serializable
+data class GuildResponse(val guild: Guild)
+
+@Serializable
+data class ChannelResponse(val channel: Channel)
+
+@Serializable
+data class InviteGuild(val id: String, val name: String, val memberCount: Int = 0)
+
+@Serializable
+data class InvitePreview(val guild: InviteGuild)
+
+@Serializable
+data class InviteCodeResponse(val code: String)
+
+@Serializable
+data class Author(val id: String, val username: String, val displayName: String)
+
+@Serializable
+data class Message(
+    val id: String,
+    val channelId: String,
+    val author: Author,
+    val content: String = "",
+    val attachmentUrl: String? = null,
+    val createdAt: Long,
+    val editedAt: Long? = null,
+)
+
+@Serializable
+data class MessagesResponse(val messages: List<Message>)
+
+@Serializable
+data class MessageResponse(val message: Message)
+
+@Serializable
+data class UploadResponse(val url: String)
+
+@Serializable
+data class Plan(
+    val code: String,
+    val name: String,
+    val description: String,
+    val priceCents: Int,
+    val durationDays: Int,
+)
+
+@Serializable
+data class PlansResponse(val plans: List<Plan>)
+
+@Serializable
+data class Payment(
+    val id: String,
+    val planCode: String,
+    val planName: String? = null,
+    val amountCents: Int,
+    val txid: String,
+    val status: String,
+    val qrPayload: String,
+    val createdAt: Long,
+    val expiresAt: Long,
+    val paidAt: Long? = null,
+    val user: User? = null,
+)
+
+@Serializable
+data class PaymentResponse(val payment: Payment)
+
+@Serializable
+data class PaymentsResponse(val payments: List<Payment>)
+
+@Serializable
+data class EntitlementsResponse(val entitlements: List<Entitlement>)
+
+@Serializable
+data class ConfirmResponse(
+    val payment: Payment,
+    val alreadyPaid: Boolean = false,
+    val entitlements: List<Entitlement> = emptyList(),
+)
+
+@Serializable
+data class ErrorResponse(val error: String? = null)

@@ -1,0 +1,797 @@
+import { Hono } from "hono";
+import { cors } from "hono/cors";
+import { z } from "zod";
+import { mkdirSync } from "node:fs";
+import { join } from "node:path";
+import { db } from "./db";
+import {
+  createSession,
+  getUserByToken,
+  newId,
+  now,
+  publicUser,
+  requireAdmin,
+  requireAuth,
+  type AppEnv,
+  type UserRow,
+} from "./auth";
+import { hub, websocketHandlers, type WsData } from "./gateway";
+import { buildStaticPixPayload, makeTxid } from "./pix";
+
+const app = new Hono<AppEnv>();
+app.use(
+  "*",
+  cors({
+    origin: "*",
+    allowHeaders: ["Authorization", "Content-Type"],
+    allowMethods: ["GET", "POST", "PATCH", "DELETE", "OPTIONS"],
+  }),
+);
+
+const DATA_DIR = join(import.meta.dir, "..", "data");
+const UPLOAD_DIR = join(DATA_DIR, "uploads");
+mkdirSync(UPLOAD_DIR, { recursive: true });
+
+// ---------------------------------------------------------------------------
+// Tipos e helpers
+// ---------------------------------------------------------------------------
+
+interface GuildRow {
+  id: string;
+  name: string;
+  owner_id: string;
+  created_at: number;
+}
+interface ChannelRow {
+  id: string;
+  guild_id: string;
+  name: string;
+  type: string;
+  position: number;
+  created_at: number;
+}
+interface MessageRow {
+  id: string;
+  channel_id: string;
+  author_id: string;
+  content: string;
+  attachment_url: string | null;
+  created_at: number;
+  edited_at: number | null;
+  author_username: string;
+  author_display_name: string;
+}
+interface PlanRow {
+  code: string;
+  name: string;
+  description: string;
+  price_cents: number;
+  duration_days: number;
+  active: number;
+}
+interface PaymentRow {
+  id: string;
+  user_id: string;
+  plan_code: string;
+  amount_cents: number;
+  txid: string;
+  status: string;
+  qr_payload: string;
+  created_at: number;
+  expires_at: number;
+  paid_at: number | null;
+  confirmed_by: string | null;
+  canceled_at: number | null;
+}
+interface EntitlementRow {
+  id: string;
+  user_id: string;
+  plan_code: string;
+  starts_at: number;
+  ends_at: number;
+  payment_id: string;
+}
+
+function firstIssue(err: z.ZodError): string {
+  const issues = (err as any).issues ?? (err as any).errors ?? [];
+  return issues[0]?.message ?? "Dados inválidos";
+}
+
+function isMember(guildId: string, userId: string): boolean {
+  return !!db.query("SELECT 1 FROM members WHERE guild_id = ? AND user_id = ?").get(guildId, userId);
+}
+
+function channelDto(ch: ChannelRow) {
+  return { id: ch.id, guildId: ch.guild_id, name: ch.name, type: ch.type, position: ch.position };
+}
+
+function guildChannels(guildId: string) {
+  return db
+    .query<ChannelRow, [string]>(
+      "SELECT * FROM channels WHERE guild_id = ? ORDER BY position, created_at",
+    )
+    .all(guildId)
+    .map(channelDto);
+}
+
+function guildMembers(guildId: string) {
+  return db
+    .query<{ id: string; username: string; display_name: string }, [string]>(
+      `SELECT u.id, u.username, u.display_name FROM members m
+       JOIN users u ON u.id = m.user_id WHERE m.guild_id = ? ORDER BY m.joined_at`,
+    )
+    .all(guildId)
+    .map((u) => ({ id: u.id, username: u.username, displayName: u.display_name }));
+}
+
+function guildDto(g: GuildRow) {
+  return { id: g.id, name: g.name, ownerId: g.owner_id, channels: guildChannels(g.id) };
+}
+
+function messageDto(m: MessageRow) {
+  return {
+    id: m.id,
+    channelId: m.channel_id,
+    author: { id: m.author_id, username: m.author_username, displayName: m.author_display_name },
+    content: m.content,
+    attachmentUrl: m.attachment_url,
+    createdAt: m.created_at,
+    editedAt: m.edited_at,
+  };
+}
+
+function getMessage(id: string): MessageRow | null {
+  return (
+    db
+      .query<MessageRow, [string]>(
+        `SELECT m.*, u.username AS author_username, u.display_name AS author_display_name
+         FROM messages m JOIN users u ON u.id = m.author_id WHERE m.id = ?`,
+      )
+      .get(id) ?? null
+  );
+}
+
+function planDto(p: PlanRow) {
+  return {
+    code: p.code,
+    name: p.name,
+    description: p.description,
+    priceCents: p.price_cents,
+    durationDays: p.duration_days,
+  };
+}
+
+function paymentDto(p: PaymentRow, planName?: string) {
+  return {
+    id: p.id,
+    planCode: p.plan_code,
+    planName: planName ?? null,
+    amountCents: p.amount_cents,
+    txid: p.txid,
+    status: p.status,
+    qrPayload: p.qr_payload,
+    createdAt: p.created_at,
+    expiresAt: p.expires_at,
+    paidAt: p.paid_at,
+  };
+}
+
+function activeEntitlements(userId: string) {
+  return db
+    .query<
+      { id: string; plan_code: string; plan_name: string; starts_at: number; ends_at: number },
+      [string, number]
+    >(
+      `SELECT e.id, e.plan_code, p.name AS plan_name, e.starts_at, e.ends_at
+       FROM entitlements e JOIN plans p ON p.code = e.plan_code
+       WHERE e.user_id = ? AND e.ends_at > ? ORDER BY e.ends_at DESC`,
+    )
+    .all(userId, now())
+    .map((e) => ({
+      id: e.id,
+      planCode: e.plan_code,
+      planName: e.plan_name,
+      startsAt: e.starts_at,
+      endsAt: e.ends_at,
+    }));
+}
+
+function expireOldPayments() {
+  db.query("UPDATE payments SET status = 'expired' WHERE status = 'pending' AND expires_at <= ?").run(
+    now(),
+  );
+}
+
+function randomCode(length: number): string {
+  const alphabet = "abcdefghjkmnpqrstuvwxyz23456789";
+  const bytes = crypto.getRandomValues(new Uint8Array(length));
+  let out = "";
+  for (const b of bytes) out += alphabet[b % alphabet.length];
+  return out;
+}
+
+/** Cria o servidor padrão "Soli" com o canal #geral e o convite "soli". */
+function seedDefaultGuild(ownerId: string) {
+  const t = now();
+  const guildId = newId();
+  db.query("INSERT INTO guilds (id, name, owner_id, created_at) VALUES (?, ?, ?, ?)").run(
+    guildId,
+    "Soli",
+    ownerId,
+    t,
+  );
+  db.query(
+    "INSERT INTO channels (id, guild_id, name, type, position, created_at) VALUES (?, ?, ?, 'text', 0, ?)",
+  ).run(newId(), guildId, "geral", t);
+  db.query("INSERT INTO members (guild_id, user_id, joined_at) VALUES (?, ?, ?)").run(
+    guildId,
+    ownerId,
+    t,
+  );
+  db.query(
+    "INSERT OR IGNORE INTO invites (code, guild_id, created_by, created_at) VALUES ('soli', ?, ?, ?)",
+  ).run(guildId, ownerId, t);
+}
+
+// ---------------------------------------------------------------------------
+// Status
+// ---------------------------------------------------------------------------
+
+app.get("/", (c) => c.json({ name: "Soli API", ok: true, time: now() }));
+
+// ---------------------------------------------------------------------------
+// Autenticação
+// ---------------------------------------------------------------------------
+
+const registerSchema = z.object({
+  username: z
+    .string()
+    .regex(/^[a-z0-9_.]{3,20}$/, "Usuário: 3 a 20 caracteres (letras minúsculas, números, _ ou .)"),
+  email: z.string().email("E-mail inválido"),
+  password: z.string().min(8, "A senha precisa de pelo menos 8 caracteres").max(200),
+  displayName: z.string().trim().min(1).max(40).optional(),
+});
+
+app.post("/auth/register", async (c) => {
+  const parsed = registerSchema.safeParse(await c.req.json().catch(() => null));
+  if (!parsed.success) return c.json({ error: firstIssue(parsed.error) }, 400);
+
+  const { username, password } = parsed.data;
+  const email = parsed.data.email.toLowerCase();
+  const displayName = parsed.data.displayName || username;
+
+  const exists = db.query("SELECT 1 FROM users WHERE username = ? OR email = ?").get(username, email);
+  if (exists) return c.json({ error: "Usuário ou e-mail já cadastrado" }, 409);
+
+  const count = db.query<{ n: number }, []>("SELECT COUNT(*) AS n FROM users").get()!.n;
+  const isAdmin = count === 0 ? 1 : 0;
+  const id = newId();
+  const hash = await Bun.password.hash(password, { algorithm: "argon2id" });
+  db.query(
+    "INSERT INTO users (id, username, display_name, email, password_hash, is_admin, created_at) VALUES (?, ?, ?, ?, ?, ?, ?)",
+  ).run(id, username, displayName, email, hash, isAdmin, now());
+
+  if (isAdmin) seedDefaultGuild(id);
+
+  const token = createSession(id);
+  const user = db.query<UserRow, [string]>("SELECT * FROM users WHERE id = ?").get(id)!;
+  return c.json({ token, user: publicUser(user) }, 201);
+});
+
+app.post("/auth/login", async (c) => {
+  const body = await c.req.json().catch(() => null);
+  const login = typeof body?.login === "string" ? body.login.trim().toLowerCase() : "";
+  const password = typeof body?.password === "string" ? body.password : "";
+  if (!login || !password) return c.json({ error: "Informe usuário/e-mail e senha" }, 400);
+
+  const user = db
+    .query<UserRow, [string]>("SELECT * FROM users WHERE username = ? OR email = ?")
+    .get(login, login);
+  if (!user || !(await Bun.password.verify(password, user.password_hash))) {
+    return c.json({ error: "Usuário ou senha inválidos" }, 401);
+  }
+
+  const token = createSession(user.id);
+  return c.json({ token, user: publicUser(user) });
+});
+
+app.post("/auth/logout", requireAuth, (c) => {
+  db.query("DELETE FROM sessions WHERE token = ?").run(c.get("token"));
+  return c.json({ ok: true });
+});
+
+app.get("/auth/me", requireAuth, (c) => {
+  const user = c.get("user");
+  return c.json({ user: publicUser(user), entitlements: activeEntitlements(user.id) });
+});
+
+// ---------------------------------------------------------------------------
+// Servidores (guilds), canais e convites
+// ---------------------------------------------------------------------------
+
+app.get("/guilds", requireAuth, (c) => {
+  const user = c.get("user");
+  const rows = db
+    .query<GuildRow, [string]>(
+      `SELECT g.* FROM guilds g JOIN members m ON m.guild_id = g.id
+       WHERE m.user_id = ? ORDER BY m.joined_at`,
+    )
+    .all(user.id);
+  return c.json({ guilds: rows.map(guildDto) });
+});
+
+app.post("/guilds", requireAuth, async (c) => {
+  const user = c.get("user");
+  const body = await c.req.json().catch(() => null);
+  const name = typeof body?.name === "string" ? body.name.trim() : "";
+  if (name.length < 2 || name.length > 50) {
+    return c.json({ error: "Nome do servidor: 2 a 50 caracteres" }, 400);
+  }
+
+  const t = now();
+  const guildId = newId();
+  db.query("INSERT INTO guilds (id, name, owner_id, created_at) VALUES (?, ?, ?, ?)").run(
+    guildId,
+    name,
+    user.id,
+    t,
+  );
+  db.query(
+    "INSERT INTO channels (id, guild_id, name, type, position, created_at) VALUES (?, ?, ?, 'text', 0, ?)",
+  ).run(newId(), guildId, "geral", t);
+  db.query("INSERT INTO members (guild_id, user_id, joined_at) VALUES (?, ?, ?)").run(
+    guildId,
+    user.id,
+    t,
+  );
+  const code = randomCode(8);
+  db.query("INSERT INTO invites (code, guild_id, created_by, created_at) VALUES (?, ?, ?, ?)").run(
+    code,
+    guildId,
+    user.id,
+    t,
+  );
+
+  const guild = db.query<GuildRow, [string]>("SELECT * FROM guilds WHERE id = ?").get(guildId)!;
+  return c.json({ guild: { ...guildDto(guild), inviteCode: code } }, 201);
+});
+
+app.get("/guilds/:id", requireAuth, (c) => {
+  const user = c.get("user");
+  const guild = db.query<GuildRow, [string]>("SELECT * FROM guilds WHERE id = ?").get(c.req.param("id"));
+  if (!guild) return c.json({ error: "Servidor não encontrado" }, 404);
+  if (!isMember(guild.id, user.id)) return c.json({ error: "Você não é membro deste servidor" }, 403);
+  return c.json({
+    guild: { ...guildDto(guild), members: guildMembers(guild.id), online: hub.onlineUserIds() },
+  });
+});
+
+app.post("/guilds/:id/channels", requireAuth, async (c) => {
+  const user = c.get("user");
+  const guild = db.query<GuildRow, [string]>("SELECT * FROM guilds WHERE id = ?").get(c.req.param("id"));
+  if (!guild) return c.json({ error: "Servidor não encontrado" }, 404);
+  if (guild.owner_id !== user.id) return c.json({ error: "Só o dono pode criar canais" }, 403);
+
+  const body = await c.req.json().catch(() => null);
+  const raw = typeof body?.name === "string" ? body.name.trim().toLowerCase() : "";
+  const name = raw
+    .normalize("NFD")
+    .replace(/[\u0300-\u036f]/g, "")
+    .replace(/[^a-z0-9-]+/g, "-")
+    .replace(/^-+|-+$/g, "")
+    .slice(0, 30);
+  if (name.length < 1) return c.json({ error: "Nome do canal inválido" }, 400);
+
+  const count = db
+    .query<{ n: number }, [string]>("SELECT COUNT(*) AS n FROM channels WHERE guild_id = ?")
+    .get(guild.id)!.n;
+  const id = newId();
+  db.query(
+    "INSERT INTO channels (id, guild_id, name, type, position, created_at) VALUES (?, ?, ?, 'text', ?, ?)",
+  ).run(id, guild.id, name, count, now());
+
+  const channel = db.query<ChannelRow, [string]>("SELECT * FROM channels WHERE id = ?").get(id)!;
+  const dto = channelDto(channel);
+  hub.broadcastGuild(guild.id, { type: "channel.create", data: dto });
+  return c.json({ channel: dto }, 201);
+});
+
+app.post("/guilds/:id/invites", requireAuth, (c) => {
+  const user = c.get("user");
+  const guild = db.query<GuildRow, [string]>("SELECT * FROM guilds WHERE id = ?").get(c.req.param("id"));
+  if (!guild) return c.json({ error: "Servidor não encontrado" }, 404);
+  if (guild.owner_id !== user.id) return c.json({ error: "Só o dono pode gerar convites" }, 403);
+
+  const code = randomCode(8);
+  db.query("INSERT INTO invites (code, guild_id, created_by, created_at) VALUES (?, ?, ?, ?)").run(
+    code,
+    guild.id,
+    user.id,
+    now(),
+  );
+  return c.json({ code }, 201);
+});
+
+app.get("/invites/:code", requireAuth, (c) => {
+  const invite = db
+    .query<{ guild_id: string; expires_at: number | null; max_uses: number | null; uses: number }, [string]>(
+      "SELECT guild_id, expires_at, max_uses, uses FROM invites WHERE code = ?",
+    )
+    .get(c.req.param("code").toLowerCase());
+  if (!invite) return c.json({ error: "Convite inválido" }, 404);
+  if (invite.expires_at && invite.expires_at < now()) return c.json({ error: "Convite expirado" }, 410);
+  if (invite.max_uses && invite.uses >= invite.max_uses) {
+    return c.json({ error: "Convite esgotado" }, 410);
+  }
+  const guild = db.query<GuildRow, [string]>("SELECT * FROM guilds WHERE id = ?").get(invite.guild_id)!;
+  const members = db
+    .query<{ n: number }, [string]>("SELECT COUNT(*) AS n FROM members WHERE guild_id = ?")
+    .get(guild.id)!.n;
+  return c.json({ guild: { id: guild.id, name: guild.name, memberCount: members } });
+});
+
+app.post("/invites/:code/join", requireAuth, (c) => {
+  const user = c.get("user");
+  const invite = db
+    .query<{ guild_id: string; expires_at: number | null; max_uses: number | null; uses: number }, [string]>(
+      "SELECT guild_id, expires_at, max_uses, uses FROM invites WHERE code = ?",
+    )
+    .get(c.req.param("code").toLowerCase());
+  if (!invite) return c.json({ error: "Convite inválido" }, 404);
+  if (invite.expires_at && invite.expires_at < now()) return c.json({ error: "Convite expirado" }, 410);
+  if (invite.max_uses && invite.uses >= invite.max_uses) {
+    return c.json({ error: "Convite esgotado" }, 410);
+  }
+
+  const guild = db.query<GuildRow, [string]>("SELECT * FROM guilds WHERE id = ?").get(invite.guild_id)!;
+  if (!isMember(guild.id, user.id)) {
+    db.query("INSERT INTO members (guild_id, user_id, joined_at) VALUES (?, ?, ?)").run(
+      guild.id,
+      user.id,
+      now(),
+    );
+    db.query("UPDATE invites SET uses = uses + 1 WHERE code = ?").run(c.req.param("code").toLowerCase());
+    hub.broadcastGuild(guild.id, {
+      type: "member.join",
+      data: { guildId: guild.id, user: publicUser(user) },
+    });
+  }
+  return c.json({ guild: guildDto(guild) });
+});
+
+app.post("/guilds/:id/leave", requireAuth, (c) => {
+  const user = c.get("user");
+  const guild = db.query<GuildRow, [string]>("SELECT * FROM guilds WHERE id = ?").get(c.req.param("id"));
+  if (!guild) return c.json({ error: "Servidor não encontrado" }, 404);
+  if (guild.owner_id === user.id) return c.json({ error: "O dono não pode sair do próprio servidor" }, 400);
+  db.query("DELETE FROM members WHERE guild_id = ? AND user_id = ?").run(guild.id, user.id);
+  hub.broadcastGuild(guild.id, {
+    type: "member.leave",
+    data: { guildId: guild.id, userId: user.id },
+  });
+  return c.json({ ok: true });
+});
+
+// ---------------------------------------------------------------------------
+// Mensagens
+// ---------------------------------------------------------------------------
+
+function channelAccess(channelId: string, userId: string) {
+  const channel = db.query<ChannelRow, [string]>("SELECT * FROM channels WHERE id = ?").get(channelId);
+  if (!channel) return { error: "Canal não encontrado", status: 404 as const };
+  if (!isMember(channel.guild_id, userId)) {
+    return { error: "Você não é membro deste servidor", status: 403 as const };
+  }
+  return { channel };
+}
+
+app.get("/channels/:id/messages", requireAuth, (c) => {
+  const user = c.get("user");
+  const access = channelAccess(c.req.param("id"), user.id);
+  if ("error" in access) return c.json({ error: access.error }, access.status);
+
+  const rawLimit = Number.parseInt(c.req.query("limit") ?? "50", 10);
+  const limit = Math.min(Math.max(Number.isFinite(rawLimit) ? rawLimit : 50, 1), 100);
+  const before = c.req.query("before");
+
+  const baseSelect = `SELECT m.*, u.username AS author_username, u.display_name AS author_display_name
+                      FROM messages m JOIN users u ON u.id = m.author_id`;
+  const rows = before
+    ? db
+        .query<MessageRow, [string, string, number]>(
+          `${baseSelect} WHERE m.channel_id = ? AND m.id < ? ORDER BY m.id DESC LIMIT ?`,
+        )
+        .all(access.channel.id, before, limit)
+    : db
+        .query<MessageRow, [string, number]>(
+          `${baseSelect} WHERE m.channel_id = ? ORDER BY m.id DESC LIMIT ?`,
+        )
+        .all(access.channel.id, limit);
+
+  rows.reverse();
+  return c.json({ messages: rows.map(messageDto) });
+});
+
+const messageSchema = z
+  .object({
+    content: z.string().max(4000, "Mensagem muito longa (máximo 4000 caracteres)").optional(),
+    attachmentUrl: z
+      .string()
+      .regex(/^\/uploads\/[A-Za-z0-9-]+\.(png|jpg|gif|webp)$/, "Anexo inválido")
+      .optional(),
+  })
+  .refine((v) => (v.content?.trim().length ?? 0) > 0 || !!v.attachmentUrl, {
+    message: "Escreva uma mensagem ou envie uma imagem",
+  });
+
+app.post("/channels/:id/messages", requireAuth, async (c) => {
+  const user = c.get("user");
+  const access = channelAccess(c.req.param("id"), user.id);
+  if ("error" in access) return c.json({ error: access.error }, access.status);
+
+  const parsed = messageSchema.safeParse(await c.req.json().catch(() => null));
+  if (!parsed.success) return c.json({ error: firstIssue(parsed.error) }, 400);
+
+  const id = newId();
+  db.query(
+    "INSERT INTO messages (id, channel_id, author_id, content, attachment_url, created_at) VALUES (?, ?, ?, ?, ?, ?)",
+  ).run(
+    id,
+    access.channel.id,
+    user.id,
+    parsed.data.content?.trim() ?? "",
+    parsed.data.attachmentUrl ?? null,
+    now(),
+  );
+
+  const dto = messageDto(getMessage(id)!);
+  hub.broadcastGuild(access.channel.guild_id, { type: "message.create", data: dto });
+  return c.json({ message: dto }, 201);
+});
+
+app.delete("/messages/:id", requireAuth, (c) => {
+  const user = c.get("user");
+  const msg = db.query<MessageRow, [string]>("SELECT * FROM messages WHERE id = ?").get(c.req.param("id"));
+  if (!msg) return c.json({ error: "Mensagem não encontrada" }, 404);
+
+  const channel = db.query<ChannelRow, [string]>("SELECT * FROM channels WHERE id = ?").get(msg.channel_id)!;
+  const guild = db.query<GuildRow, [string]>("SELECT * FROM guilds WHERE id = ?").get(channel.guild_id)!;
+  if (msg.author_id !== user.id && guild.owner_id !== user.id) {
+    return c.json({ error: "Sem permissão para apagar esta mensagem" }, 403);
+  }
+
+  db.query("DELETE FROM messages WHERE id = ?").run(msg.id);
+  hub.broadcastGuild(guild.id, {
+    type: "message.delete",
+    data: { id: msg.id, channelId: msg.channel_id },
+  });
+  return c.json({ ok: true });
+});
+
+// ---------------------------------------------------------------------------
+// Upload de imagens
+// ---------------------------------------------------------------------------
+
+const MAX_UPLOAD_BASE = 8 * 1024 * 1024;
+const MAX_UPLOAD_PLUS = 25 * 1024 * 1024;
+const ALLOWED_TYPES: Record<string, string> = {
+  "image/png": "png",
+  "image/jpeg": "jpg",
+  "image/gif": "gif",
+  "image/webp": "webp",
+};
+
+app.post("/upload", requireAuth, async (c) => {
+  const user = c.get("user");
+  const form = await c.req.parseBody().catch(() => null);
+  const file = form?.file;
+  if (!(file instanceof File)) return c.json({ error: "Envie um arquivo no campo 'file'" }, 400);
+
+  const ext = ALLOWED_TYPES[file.type];
+  if (!ext) return c.json({ error: "Formato não suportado (use PNG, JPG, GIF ou WEBP)" }, 415);
+
+  const hasPlus = activeEntitlements(user.id).some((e) => e.planCode === "soli_plus");
+  const max = hasPlus ? MAX_UPLOAD_PLUS : MAX_UPLOAD_BASE;
+  if (file.size > max) {
+    return c.json(
+      { error: `Arquivo muito grande (máximo ${Math.round(max / 1024 / 1024)} MB no seu plano)` },
+      413,
+    );
+  }
+
+  const name = `${newId()}.${ext}`;
+  await Bun.write(join(UPLOAD_DIR, name), file);
+  return c.json({ url: `/uploads/${name}`, size: file.size, contentType: file.type }, 201);
+});
+
+// ---------------------------------------------------------------------------
+// Planos, Pix manual e assinaturas
+// ---------------------------------------------------------------------------
+
+app.get("/plans", requireAuth, (c) => {
+  const plans = db
+    .query<PlanRow, []>("SELECT * FROM plans WHERE active = 1 ORDER BY price_cents")
+    .all()
+    .map(planDto);
+  return c.json({ plans });
+});
+
+app.post("/payments", requireAuth, async (c) => {
+  const user = c.get("user");
+  const body = await c.req.json().catch(() => null);
+  const planCode = typeof body?.planCode === "string" ? body.planCode : "";
+  const plan = db.query<PlanRow, [string]>("SELECT * FROM plans WHERE code = ? AND active = 1").get(planCode);
+  if (!plan) return c.json({ error: "Plano não encontrado" }, 404);
+
+  const key = process.env.PIX_KEY?.trim();
+  if (!key || key === "coloque-sua-chave-pix-aqui") {
+    return c.json({ error: "Pix não configurado no servidor (defina PIX_KEY no .env)" }, 503);
+  }
+
+  const id = newId();
+  const txid = makeTxid();
+  const t = now();
+  const expiresAt = t + 24 * 60 * 60 * 1000;
+  const qrPayload = buildStaticPixPayload({
+    key,
+    name: process.env.PIX_NAME ?? "SOLI",
+    city: process.env.PIX_CITY ?? "BRASIL",
+    amountCents: plan.price_cents,
+    txid,
+    description: plan.name,
+  });
+
+  db.query(
+    `INSERT INTO payments (id, user_id, plan_code, amount_cents, txid, status, qr_payload, created_at, expires_at)
+     VALUES (?, ?, ?, ?, ?, 'pending', ?, ?, ?)`,
+  ).run(id, user.id, plan.code, plan.price_cents, txid, qrPayload, t, expiresAt);
+
+  const payment = db.query<PaymentRow, [string]>("SELECT * FROM payments WHERE id = ?").get(id)!;
+  return c.json({ payment: paymentDto(payment, plan.name) }, 201);
+});
+
+app.get("/payments/mine", requireAuth, (c) => {
+  const user = c.get("user");
+  expireOldPayments();
+  const rows = db
+    .query<PaymentRow & { plan_name: string }, [string]>(
+      `SELECT p.*, pl.name AS plan_name FROM payments p JOIN plans pl ON pl.code = p.plan_code
+       WHERE p.user_id = ? ORDER BY p.created_at DESC LIMIT 30`,
+    )
+    .all(user.id);
+  return c.json({ payments: rows.map((p) => paymentDto(p, p.plan_name)) });
+});
+
+app.get("/me/entitlements", requireAuth, (c) => {
+  return c.json({ entitlements: activeEntitlements(c.get("user").id) });
+});
+
+// ------------------------------- Admin -------------------------------------
+
+app.get("/admin/payments", requireAuth, requireAdmin, (c) => {
+  expireOldPayments();
+  const status = c.req.query("status");
+  const base = `SELECT p.*, u.username, u.display_name, pl.name AS plan_name
+                FROM payments p JOIN users u ON u.id = p.user_id JOIN plans pl ON pl.code = p.plan_code`;
+  const rows = status
+    ? db
+        .query<PaymentRow & { username: string; display_name: string; plan_name: string }, [string]>(
+          `${base} WHERE p.status = ? ORDER BY p.created_at DESC LIMIT 100`,
+        )
+        .all(status)
+    : db
+        .query<PaymentRow & { username: string; display_name: string; plan_name: string }, []>(
+          `${base} ORDER BY p.created_at DESC LIMIT 100`,
+        )
+        .all();
+  return c.json({
+    payments: rows.map((p) => ({
+      ...paymentDto(p, p.plan_name),
+      user: { id: p.user_id, username: p.username, displayName: p.display_name },
+    })),
+  });
+});
+
+app.post("/admin/payments/:id/confirm", requireAuth, requireAdmin, (c) => {
+  const admin = c.get("user");
+  const id = c.req.param("id");
+
+  const result = db.transaction(() => {
+    const p = db.query<PaymentRow, [string]>("SELECT * FROM payments WHERE id = ?").get(id);
+    if (!p) return { status: 404 as const, error: "Pagamento não encontrado" };
+    if (p.status === "paid") return { status: 200 as const, payment: p, alreadyPaid: true };
+    if (p.status !== "pending") {
+      return { status: 409 as const, error: `Pagamento está como '${p.status}' e não pode ser confirmado` };
+    }
+
+    const plan = db.query<PlanRow, [string]>("SELECT * FROM plans WHERE code = ?").get(p.plan_code)!;
+    const t = now();
+    const updated = db
+      .query("UPDATE payments SET status = 'paid', paid_at = ?, confirmed_by = ? WHERE id = ? AND status = 'pending'")
+      .run(t, admin.id, id);
+    if (updated.changes !== 1) return { status: 409 as const, error: "Pagamento alterado por outra requisição" };
+
+    const duration = plan.duration_days * 24 * 60 * 60 * 1000;
+    const active = db
+      .query<EntitlementRow, [string, string, number]>(
+        "SELECT * FROM entitlements WHERE user_id = ? AND plan_code = ? AND ends_at > ? ORDER BY ends_at DESC LIMIT 1",
+      )
+      .get(p.user_id, p.plan_code, t);
+    if (active) {
+      db.query("UPDATE entitlements SET ends_at = ends_at + ? WHERE id = ?").run(duration, active.id);
+    } else {
+      db.query(
+        "INSERT INTO entitlements (id, user_id, plan_code, starts_at, ends_at, payment_id) VALUES (?, ?, ?, ?, ?, ?)",
+      ).run(newId(), p.user_id, p.plan_code, t, t + duration, p.id);
+    }
+
+    return {
+      status: 200 as const,
+      payment: { ...p, status: "paid", paid_at: t, confirmed_by: admin.id },
+      alreadyPaid: false,
+    };
+  })();
+
+  if (result.status !== 200) return c.json({ error: result.error }, result.status);
+
+  if (!result.alreadyPaid) {
+    hub.sendToUser(result.payment.user_id, {
+      type: "payment.update",
+      data: paymentDto(result.payment),
+    });
+  }
+  return c.json({
+    payment: paymentDto(result.payment),
+    alreadyPaid: result.alreadyPaid,
+    entitlements: activeEntitlements(result.payment.user_id),
+  });
+});
+
+app.post("/admin/payments/:id/cancel", requireAuth, requireAdmin, (c) => {
+  const id = c.req.param("id");
+  const p = db.query<PaymentRow, [string]>("SELECT * FROM payments WHERE id = ?").get(id);
+  if (!p) return c.json({ error: "Pagamento não encontrado" }, 404);
+  if (p.status !== "pending") {
+    return c.json({ error: `Pagamento está como '${p.status}' e não pode ser cancelado` }, 409);
+  }
+  db.query("UPDATE payments SET status = 'canceled', canceled_at = ? WHERE id = ? AND status = 'pending'").run(
+    now(),
+    id,
+  );
+  return c.json({ ok: true });
+});
+
+// ---------------------------------------------------------------------------
+// Servidor HTTP + WebSocket
+// ---------------------------------------------------------------------------
+
+const port = Number(process.env.PORT ?? 8787);
+
+const server = Bun.serve<WsData>({
+  port,
+  hostname: "0.0.0.0",
+  async fetch(req, srv) {
+    const url = new URL(req.url);
+
+    if (url.pathname === "/gateway") {
+      const token = url.searchParams.get("token") ?? "";
+      const user = token ? getUserByToken(token) : null;
+      if (!user) return Response.json({ error: "Não autenticado" }, { status: 401 });
+      if (srv.upgrade(req, { data: { userId: user.id } })) return undefined as unknown as Response;
+      return new Response("Falha no upgrade para WebSocket", { status: 400 });
+    }
+
+    if (url.pathname.startsWith("/uploads/")) {
+      const name = url.pathname.slice("/uploads/".length);
+      if (!/^[A-Za-z0-9-]+\.(png|jpg|gif|webp)$/.test(name)) return new Response("Not found", { status: 404 });
+      const file = Bun.file(join(UPLOAD_DIR, name));
+      if (!(await file.exists())) return new Response("Not found", { status: 404 });
+      return new Response(file);
+    }
+
+    return app.fetch(req);
+  },
+  websocket: websocketHandlers(),
+});
+
+console.log(`Soli API rodando em http://localhost:${server.port}`);

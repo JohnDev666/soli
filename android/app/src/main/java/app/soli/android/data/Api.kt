@@ -1,0 +1,184 @@
+package app.soli.android.data
+
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.withContext
+import kotlinx.serialization.encodeToString
+import kotlinx.serialization.json.Json
+import okhttp3.MediaType.Companion.toMediaType
+import okhttp3.MultipartBody
+import okhttp3.OkHttpClient
+import okhttp3.Request
+import okhttp3.RequestBody.Companion.toRequestBody
+import java.util.concurrent.TimeUnit
+
+class ApiException(val status: Int, message: String) : Exception(message)
+
+/** Cliente HTTP da API do Soli. */
+class Api {
+    private val json = Json {
+        ignoreUnknownKeys = true
+        encodeDefaults = true
+        explicitNulls = false
+    }
+
+    private val client = OkHttpClient.Builder()
+        .connectTimeout(10, TimeUnit.SECONDS)
+        .readTimeout(30, TimeUnit.SECONDS)
+        .writeTimeout(60, TimeUnit.SECONDS)
+        .build()
+
+    @Volatile
+    var baseUrl: String = DEFAULT_BASE_URL
+        private set
+
+    @Volatile
+    var token: String? = null
+        private set
+
+    fun configure(baseUrl: String, token: String?) {
+        this.baseUrl = baseUrl.trimEnd('/')
+        this.token = token
+    }
+
+    private suspend fun call(method: String, path: String, body: String? = null, auth: Boolean = true): String =
+        withContext(Dispatchers.IO) {
+            val builder = Request.Builder().url(baseUrl + path)
+            if (auth) token?.let { builder.header("Authorization", "Bearer $it") }
+            when (method) {
+                "GET" -> builder.get()
+                "DELETE" -> builder.delete()
+                else -> builder.method(method, (body ?: "{}").toRequestBody(JSON_MEDIA))
+            }
+            client.newCall(builder.build()).execute().use { res ->
+                val text = res.body?.string().orEmpty()
+                if (!res.isSuccessful) {
+                    val msg = runCatching { json.decodeFromString<ErrorResponse>(text).error }.getOrNull()
+                        ?: "Erro ${res.code}"
+                    throw ApiException(res.code, msg)
+                }
+                text
+            }
+        }
+
+    private suspend inline fun <reified T> get(path: String): T = json.decodeFromString(call("GET", path))
+    private suspend inline fun <reified T> post(path: String, body: Any? = null): T =
+        json.decodeFromString(call("POST", path, body?.let { json.encodeToString(it) }))
+
+    // ------------------------------ Auth ------------------------------------
+
+    suspend fun register(
+        username: String,
+        email: String,
+        password: String,
+        displayName: String?,
+    ): AuthResponse = post("/auth/register", RegisterBody(username, email, password, displayName))
+
+    suspend fun login(login: String, password: String): AuthResponse =
+        post("/auth/login", LoginBody(login, password))
+
+    suspend fun logout() {
+        call("POST", "/auth/logout", "{}")
+    }
+
+    suspend fun me(): MeResponse = get("/auth/me")
+
+    // ----------------------------- Guilds -----------------------------------
+
+    suspend fun guilds(): GuildsResponse = get("/guilds")
+
+    suspend fun createGuild(name: String): GuildResponse = post("/guilds", NameBody(name))
+
+    suspend fun guild(id: String): GuildResponse = get("/guilds/$id")
+
+    suspend fun createChannel(guildId: String, name: String): ChannelResponse =
+        post("/guilds/$guildId/channels", NameBody(name))
+
+    suspend fun createInvite(guildId: String): InviteCodeResponse = post("/guilds/$guildId/invites")
+
+    suspend fun invite(code: String): InvitePreview = get("/invites/$code")
+
+    suspend fun joinInvite(code: String): GuildResponse = post("/invites/$code/join")
+
+    suspend fun leaveGuild(guildId: String) {
+        call("POST", "/guilds/$guildId/leave", "{}")
+    }
+
+    // ---------------------------- Mensagens ---------------------------------
+
+    suspend fun messages(channelId: String, before: String? = null, limit: Int = 50): MessagesResponse {
+        val query = buildString {
+            append("?limit=$limit")
+            if (before != null) append("&before=$before")
+        }
+        return get("/channels/$channelId/messages$query")
+    }
+
+    suspend fun sendMessage(channelId: String, content: String, attachmentUrl: String?): MessageResponse =
+        post("/channels/$channelId/messages", SendMessageBody(content, attachmentUrl))
+
+    suspend fun deleteMessage(id: String) {
+        call("DELETE", "/messages/$id")
+    }
+
+    suspend fun upload(bytes: ByteArray, mime: String, filename: String): UploadResponse =
+        withContext(Dispatchers.IO) {
+            val body = MultipartBody.Builder()
+                .setType(MultipartBody.FORM)
+                .addFormDataPart("file", filename, bytes.toRequestBody(mime.toMediaType()))
+                .build()
+            val builder = Request.Builder().url(baseUrl + "/upload").post(body)
+            token?.let { builder.header("Authorization", "Bearer $it") }
+            client.newCall(builder.build()).execute().use { res ->
+                val text = res.body?.string().orEmpty()
+                if (!res.isSuccessful) {
+                    val msg = runCatching { json.decodeFromString<ErrorResponse>(text).error }.getOrNull()
+                        ?: "Erro ${res.code}"
+                    throw ApiException(res.code, msg)
+                }
+                json.decodeFromString(text)
+            }
+        }
+
+    // ------------------------------ Pix -------------------------------------
+
+    suspend fun plans(): PlansResponse = get("/plans")
+
+    suspend fun createPayment(planCode: String): PaymentResponse = post("/payments", PlanBody(planCode))
+
+    suspend fun myPayments(): PaymentsResponse = get("/payments/mine")
+
+    suspend fun entitlements(): EntitlementsResponse = get("/me/entitlements")
+
+    suspend fun adminPayments(status: String? = null): PaymentsResponse =
+        get("/admin/payments" + if (status != null) "?status=$status" else "")
+
+    suspend fun confirmPayment(id: String): ConfirmResponse = post("/admin/payments/$id/confirm")
+
+    suspend fun cancelPayment(id: String) {
+        call("POST", "/admin/payments/$id/cancel", "{}")
+    }
+
+    @kotlinx.serialization.Serializable
+    private data class RegisterBody(
+        val username: String,
+        val email: String,
+        val password: String,
+        val displayName: String?,
+    )
+
+    @kotlinx.serialization.Serializable
+    private data class LoginBody(val login: String, val password: String)
+
+    @kotlinx.serialization.Serializable
+    private data class NameBody(val name: String)
+
+    @kotlinx.serialization.Serializable
+    private data class PlanBody(val planCode: String)
+
+    @kotlinx.serialization.Serializable
+    private data class SendMessageBody(val content: String, val attachmentUrl: String?)
+
+    companion object {
+        private val JSON_MEDIA = "application/json; charset=utf-8".toMediaType()
+    }
+}
