@@ -1,8 +1,20 @@
 {
-  "version": "0.6.0",
-  "versionCode": 6,
-  "apk": "soli-0.6.0.apk",
+  "version": "0.7.0",
+  "versionCode": 7,
+  "apk": "soli-0.7.0.apk",
   "notes": [
+    {
+      "version": "0.7.0",
+      "date": "25/12/2026",
+      "items": [
+        "Desempenho: o app agora é distribuído em build otimizada (release), muito mais fluida que a anterior — sem travamentos ao abrir canais e conversas cheias.",
+        "Abrir um canal ou chegar mensagem nova pula direto para o fim da conversa, sem animação percorrendo o histórico; o \"digitando…\" e os eventos em tempo real são processados fora da thread principal.",
+        "Teclado corrigido: ao tocar no campo de mensagem, a barra de digitação sobe junto com o teclado (a barra de abas dá lugar a ele) e a conversa pula para a última mensagem para você ver o que escreve.",
+        "Novidade: segure uma mensagem sua e toque em Editar — ela fica marcada como \"(editada)\" e atualiza na hora para todo mundo.",
+        "Novidade: reações de emoji! Segure qualquer mensagem para reagir com 👍 ❤️ 😂 😮 😢 🔥 e toque na reação para marcá-la ou retirá-la. Funciona em canais e nas mensagens diretas.",
+        "Internal: servidor consulta permissões em lote (sem N+1), histórico traz reações em uma única consulta e datas/horas são formatadas sem alocações por mensagem."
+      ]
+    },
     {
       "version": "0.6.0",
       "date": "25/12/2026",

@@ -61,9 +61,12 @@ class Api {
             }
         }
 
-    private suspend inline fun <reified T> get(path: String): T = json.decodeFromString(call("GET", path))
+    /** Decodifica fora da thread principal (respostas grandes como servidores/histórico). */
+    private suspend inline fun <reified T> get(path: String): T =
+        withContext(Dispatchers.IO) { json.decodeFromString(call("GET", path)) }
+
     private suspend inline fun <reified T> post(path: String, bodyJson: String? = null): T =
-        json.decodeFromString(call("POST", path, bodyJson))
+        withContext(Dispatchers.IO) { json.decodeFromString(call("POST", path, bodyJson)) }
 
     // ------------------------------ Auth ------------------------------------
 
@@ -238,6 +241,12 @@ class Api {
         call("DELETE", "/dm-messages/$id")
     }
 
+    suspend fun editDmMessage(id: String, content: String): DmMessageResponse =
+        json.decodeFromString(call("PATCH", "/dm-messages/$id", json.encodeToString(ContentBody(content))))
+
+    suspend fun toggleDmReaction(id: String, emoji: String): DmMessageResponse =
+        json.decodeFromString(call("POST", "/dm-messages/$id/reactions", json.encodeToString(ReactionBody(emoji))))
+
     // ---------------------------- Mensagens ---------------------------------
 
     suspend fun messages(channelId: String, before: String? = null, limit: Int = 50): MessagesResponse {
@@ -257,6 +266,12 @@ class Api {
     suspend fun deleteMessage(id: String) {
         call("DELETE", "/messages/$id")
     }
+
+    suspend fun editMessage(id: String, content: String): MessageResponse =
+        json.decodeFromString(call("PATCH", "/messages/$id", json.encodeToString(ContentBody(content))))
+
+    suspend fun toggleMessageReaction(id: String, emoji: String): MessageResponse =
+        json.decodeFromString(call("POST", "/messages/$id/reactions", json.encodeToString(ReactionBody(emoji))))
 
     suspend fun upload(bytes: ByteArray, mime: String, filename: String): UploadResponse =
         withContext(Dispatchers.IO) {
@@ -328,6 +343,12 @@ class Api {
 
     @kotlinx.serialization.Serializable
     private data class SendMessageBody(val content: String, val attachmentUrl: String?)
+
+    @kotlinx.serialization.Serializable
+    private data class ContentBody(val content: String)
+
+    @kotlinx.serialization.Serializable
+    private data class ReactionBody(val emoji: String)
 
     @kotlinx.serialization.Serializable
     private data class UsernameBody(val username: String)

@@ -26,6 +26,8 @@ import {
   channelOverwrites,
   channelViewerIds,
   effectivePermissions,
+  memberRolePerms,
+  resolvePermissions,
   type OverwriteRow,
 } from "./permissions";
 
@@ -217,12 +219,19 @@ function channelDtoFor(ch: ChannelRow, guild: GuildRow, userId: string) {
 /** Canais do servidor que o usuário pode ver, já com as permissões dele. */
 function guildChannelsFor(guild: GuildRow, userId: string) {
   const isOwner = guild.owner_id === userId;
+  // Cargos do membro são carregados uma vez; só as exceções variam por canal.
+  const roles = isOwner ? [] : memberRolePerms(guild.id, userId);
   return db
     .query<ChannelRow, [string]>(
       "SELECT * FROM channels WHERE guild_id = ? ORDER BY position, created_at",
     )
     .all(guild.id)
-    .map((ch) => ({ ch, perms: effectivePermissions(guild.id, ch.id, userId) }))
+    .map((ch) => ({
+      ch,
+      perms: isOwner
+        ? ALL_PERMS
+        : resolvePermissions(guild.owner_id, userId, roles, channelOverwrites(ch.id)),
+    }))
     .filter((x) => (x.perms & PERM.VIEW) !== 0)
     .map((x) => channelDto(x.ch, x.perms, isOwner));
 }
@@ -279,7 +288,50 @@ function guildDto(g: GuildRow, userId: string) {
   return { id: g.id, name: g.name, ownerId: g.owner_id, channels: guildChannelsFor(g, userId) };
 }
 
-function messageDto(m: MessageRow) {
+/** Emojis aceitos nas reações (mesma lista do app). */
+const ALLOWED_EMOJIS = ["👍", "❤️", "😂", "😮", "😢", "🔥"] as const;
+
+interface ReactionDto {
+  emoji: string;
+  userIds: string[];
+}
+
+type ReactionTable = "message_reactions" | "dm_message_reactions";
+
+/** Reações de várias mensagens em uma única consulta (evita N+1 no histórico). */
+function reactionsMap(table: ReactionTable, ids: string[]): Map<string, ReactionDto[]> {
+  const map = new Map<string, ReactionDto[]>();
+  if (ids.length === 0) return map;
+  const placeholders = ids.map(() => "?").join(",");
+  const rows = db
+    .query<{ message_id: string; emoji: string; user_id: string }, string[]>(
+      `SELECT message_id, emoji, user_id FROM ${table}
+       WHERE message_id IN (${placeholders}) ORDER BY created_at`,
+    )
+    .all(...ids);
+  for (const row of rows) {
+    let list = map.get(row.message_id);
+    if (!list) {
+      list = [];
+      map.set(row.message_id, list);
+    }
+    let reaction = list.find((r) => r.emoji === row.emoji);
+    if (!reaction) {
+      reaction = { emoji: row.emoji, userIds: [] };
+      list.push(reaction);
+    }
+    reaction.userIds.push(row.user_id);
+  }
+  const order = (e: string) => ALLOWED_EMOJIS.indexOf(e as (typeof ALLOWED_EMOJIS)[number]);
+  for (const list of map.values()) list.sort((a, b) => order(a.emoji) - order(b.emoji));
+  return map;
+}
+
+function reactionsFor(table: ReactionTable, id: string): ReactionDto[] {
+  return reactionsMap(table, [id]).get(id) ?? [];
+}
+
+function messageDto(m: MessageRow, reactions: ReactionDto[] = []) {
   return {
     id: m.id,
     channelId: m.channel_id,
@@ -293,6 +345,7 @@ function messageDto(m: MessageRow) {
     attachmentUrl: m.attachment_url,
     createdAt: m.created_at,
     editedAt: m.edited_at,
+    reactions,
   };
 }
 
@@ -310,7 +363,7 @@ function getMessage(id: string): MessageRow | null {
 
 // ------------------------- Amizades e DMs: helpers -------------------------
 
-function dmMessageDto(m: DmMessageRow) {
+function dmMessageDto(m: DmMessageRow, reactions: ReactionDto[] = []) {
   return {
     id: m.id,
     dmId: m.dm_id,
@@ -324,6 +377,7 @@ function dmMessageDto(m: DmMessageRow) {
     attachmentUrl: m.attachment_url,
     createdAt: m.created_at,
     editedAt: m.edited_at,
+    reactions,
   };
 }
 
@@ -983,7 +1037,8 @@ app.get("/channels/:id/messages", requireAuth, (c) => {
         .all(access.channel.id, limit);
 
   rows.reverse();
-  return c.json({ messages: rows.map(messageDto) });
+  const rmap = reactionsMap("message_reactions", rows.map((m) => m.id));
+  return c.json({ messages: rows.map((m) => messageDto(m, rmap.get(m.id) ?? [])) });
 });
 
 const messageSchema = z
@@ -1029,6 +1084,84 @@ app.post("/channels/:id/messages", requireAuth, async (c) => {
   return c.json({ message: dto }, 201);
 });
 
+const editMessageSchema = z.object({
+  content: z
+    .string()
+    .trim()
+    .min(1, "Escreva a mensagem")
+    .max(4000, "Mensagem muito longa (máximo 4000 caracteres)"),
+});
+
+app.patch("/messages/:id", requireAuth, async (c) => {
+  const user = c.get("user");
+  const msg = db.query<MessageRow, [string]>("SELECT * FROM messages WHERE id = ?").get(c.req.param("id"));
+  if (!msg) return c.json({ error: "Mensagem não encontrada" }, 404);
+  if (msg.author_id === BOT_ID) {
+    return c.json({ error: "Mensagens do Soli Bot não podem ser editadas" }, 403);
+  }
+  if (msg.author_id !== user.id) {
+    return c.json({ error: "Só o autor pode editar esta mensagem" }, 403);
+  }
+  const access = channelAccess(msg.channel_id, user.id);
+  if ("error" in access) return c.json({ error: access.error }, access.status);
+
+  const parsed = editMessageSchema.safeParse(await c.req.json().catch(() => null));
+  if (!parsed.success) return c.json({ error: firstIssue(parsed.error) }, 400);
+
+  db.query("UPDATE messages SET content = ?, edited_at = ? WHERE id = ?").run(
+    parsed.data.content,
+    now(),
+    msg.id,
+  );
+  const dto = messageDto(getMessage(msg.id)!, reactionsFor("message_reactions", msg.id));
+  sendToChannelViewers(access.channel.guild_id, msg.channel_id, {
+    type: "message.update",
+    data: dto,
+  });
+  return c.json({ message: dto });
+});
+
+const reactionSchema = z.object({
+  emoji: z
+    .string()
+    .refine((e) => (ALLOWED_EMOJIS as readonly string[]).includes(e), "Emoji não suportado"),
+});
+
+/** Liga/desliga a reação do usuário em uma mensagem do canal (precisa poder enviar). */
+app.post("/messages/:id/reactions", requireAuth, async (c) => {
+  const user = c.get("user");
+  const msg = db.query<MessageRow, [string]>("SELECT * FROM messages WHERE id = ?").get(c.req.param("id"));
+  if (!msg) return c.json({ error: "Mensagem não encontrada" }, 404);
+  const access = channelAccess(msg.channel_id, user.id, PERM.SEND);
+  if ("error" in access) return c.json({ error: access.error }, access.status);
+
+  const parsed = reactionSchema.safeParse(await c.req.json().catch(() => null));
+  if (!parsed.success) return c.json({ error: firstIssue(parsed.error) }, 400);
+  const emoji = parsed.data.emoji;
+
+  const existing = db
+    .query("SELECT 1 FROM message_reactions WHERE message_id = ? AND user_id = ? AND emoji = ?")
+    .get(msg.id, user.id, emoji);
+  if (existing) {
+    db.query("DELETE FROM message_reactions WHERE message_id = ? AND user_id = ? AND emoji = ?").run(
+      msg.id,
+      user.id,
+      emoji,
+    );
+  } else {
+    db.query(
+      "INSERT INTO message_reactions (message_id, user_id, emoji, created_at) VALUES (?, ?, ?, ?)",
+    ).run(msg.id, user.id, emoji, now());
+  }
+
+  const dto = messageDto(getMessage(msg.id)!, reactionsFor("message_reactions", msg.id));
+  sendToChannelViewers(access.channel.guild_id, msg.channel_id, {
+    type: "message.update",
+    data: dto,
+  });
+  return c.json({ message: dto });
+});
+
 app.delete("/messages/:id", requireAuth, (c) => {
   const user = c.get("user");
   const msg = db.query<MessageRow, [string]>("SELECT * FROM messages WHERE id = ?").get(c.req.param("id"));
@@ -1048,6 +1181,7 @@ app.delete("/messages/:id", requireAuth, (c) => {
     return c.json({ error: "Sem permissão para apagar esta mensagem" }, 403);
   }
 
+  db.query("DELETE FROM message_reactions WHERE message_id = ?").run(msg.id);
   db.query("DELETE FROM messages WHERE id = ?").run(msg.id);
   sendToChannelViewers(guild.id, channel.id, {
     type: "message.delete",
@@ -1353,7 +1487,8 @@ app.get("/dms/:id/messages", requireAuth, (c) => {
         .all(access.dm.id, limit);
 
   rows.reverse();
-  return c.json({ messages: rows.map(dmMessageDto) });
+  const rmap = reactionsMap("dm_message_reactions", rows.map((m) => m.id));
+  return c.json({ messages: rows.map((m) => dmMessageDto(m, rmap.get(m.id) ?? [])) });
 });
 
 app.post("/dms/:id/messages", requireAuth, async (c) => {
@@ -1386,6 +1521,67 @@ app.post("/dms/:id/messages", requireAuth, async (c) => {
   return c.json({ message: dto }, 201);
 });
 
+app.patch("/dm-messages/:id", requireAuth, async (c) => {
+  const me = c.get("user");
+  const msg = db
+    .query<DmMessageRow, [string]>("SELECT * FROM dm_messages WHERE id = ?")
+    .get(c.req.param("id"));
+  if (!msg) return c.json({ error: "Mensagem não encontrada" }, 404);
+  if (msg.author_id !== me.id) {
+    return c.json({ error: "Só o autor pode editar esta mensagem" }, 403);
+  }
+  const access = dmAccess(msg.dm_id, me.id);
+  if ("error" in access) return c.json({ error: access.error }, access.status);
+
+  const parsed = editMessageSchema.safeParse(await c.req.json().catch(() => null));
+  if (!parsed.success) return c.json({ error: firstIssue(parsed.error) }, 400);
+
+  db.query("UPDATE dm_messages SET content = ?, edited_at = ? WHERE id = ?").run(
+    parsed.data.content,
+    now(),
+    msg.id,
+  );
+  const dto = dmMessageDto(getDmMessage(msg.id)!, reactionsFor("dm_message_reactions", msg.id));
+  hub.sendToUsers([access.dm.user_a, access.dm.user_b], { type: "dm.message.update", data: dto });
+  return c.json({ message: dto });
+});
+
+/** Liga/desliga a reação do usuário em uma mensagem direta (só entre amigos). */
+app.post("/dm-messages/:id/reactions", requireAuth, async (c) => {
+  const me = c.get("user");
+  const msg = db
+    .query<DmMessageRow, [string]>("SELECT * FROM dm_messages WHERE id = ?")
+    .get(c.req.param("id"));
+  if (!msg) return c.json({ error: "Mensagem não encontrada" }, 404);
+  const access = dmAccess(msg.dm_id, me.id);
+  if ("error" in access) return c.json({ error: access.error }, access.status);
+  const otherId = access.dm.user_a === me.id ? access.dm.user_b : access.dm.user_a;
+  if (!areFriends(me.id, otherId)) {
+    return c.json({ error: "Vocês não são mais amigos. Envie um novo pedido de amizade." }, 403);
+  }
+
+  const parsed = reactionSchema.safeParse(await c.req.json().catch(() => null));
+  if (!parsed.success) return c.json({ error: firstIssue(parsed.error) }, 400);
+  const emoji = parsed.data.emoji;
+
+  const existing = db
+    .query("SELECT 1 FROM dm_message_reactions WHERE message_id = ? AND user_id = ? AND emoji = ?")
+    .get(msg.id, me.id, emoji);
+  if (existing) {
+    db.query(
+      "DELETE FROM dm_message_reactions WHERE message_id = ? AND user_id = ? AND emoji = ?",
+    ).run(msg.id, me.id, emoji);
+  } else {
+    db.query(
+      "INSERT INTO dm_message_reactions (message_id, user_id, emoji, created_at) VALUES (?, ?, ?, ?)",
+    ).run(msg.id, me.id, emoji, now());
+  }
+
+  const dto = dmMessageDto(getDmMessage(msg.id)!, reactionsFor("dm_message_reactions", msg.id));
+  hub.sendToUsers([access.dm.user_a, access.dm.user_b], { type: "dm.message.update", data: dto });
+  return c.json({ message: dto });
+});
+
 app.delete("/dm-messages/:id", requireAuth, (c) => {
   const me = c.get("user");
   const msg = db
@@ -1398,6 +1594,7 @@ app.delete("/dm-messages/:id", requireAuth, (c) => {
   const dm = db.query<DmChannelRow, [string]>("SELECT * FROM dm_channels WHERE id = ?").get(msg.dm_id);
   if (!dm) return c.json({ error: "Conversa não encontrada" }, 404);
 
+  db.query("DELETE FROM dm_message_reactions WHERE message_id = ?").run(msg.id);
   db.query("DELETE FROM dm_messages WHERE id = ?").run(msg.id);
   hub.sendToUsers([dm.user_a, dm.user_b], {
     type: "dm.message.delete",

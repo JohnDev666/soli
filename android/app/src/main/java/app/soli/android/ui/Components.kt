@@ -73,12 +73,20 @@ import com.google.zxing.BarcodeFormat
 import com.google.zxing.EncodeHintType
 import com.google.zxing.qrcode.QRCodeWriter
 import java.text.NumberFormat
-import java.text.SimpleDateFormat
-import java.util.Calendar
-import java.util.Date
+import java.time.Instant
+import java.time.LocalDate
+import java.time.ZoneId
+import java.time.format.DateTimeFormatter
 import java.util.Locale
 
 private val PT_BR = Locale("pt", "BR")
+private val ZONE: ZoneId = ZoneId.systemDefault()
+private val TIME_FMT = DateTimeFormatter.ofPattern("HH:mm", PT_BR)
+private val DAY_TIME_FMT = DateTimeFormatter.ofPattern("dd/MM HH:mm", PT_BR)
+private val DATE_TIME_FMT = DateTimeFormatter.ofPattern("dd/MM/yyyy HH:mm", PT_BR)
+private val DATE_FMT = DateTimeFormatter.ofPattern("dd/MM/yyyy", PT_BR)
+private val DAY_MONTH_FMT = DateTimeFormatter.ofPattern("dd 'de' MMMM", PT_BR)
+private val brlFormat: NumberFormat = NumberFormat.getCurrencyInstance(PT_BR)
 
 private val AUTHOR_COLORS = listOf(
     Color(0xFF7C6CFF),
@@ -105,41 +113,30 @@ val ROLE_COLORS = listOf(
 fun parseColor(hex: String): Color =
     runCatching { Color(AndroidColor.parseColor(hex)) }.getOrDefault(Color(0xFF7C6CFF))
 
-fun formatBRL(cents: Int): String = NumberFormat.getCurrencyInstance(PT_BR).format(cents / 100.0)
+fun formatBRL(cents: Int): String = brlFormat.format(cents / 100.0)
 
 fun formatTime(ms: Long): String {
-    val cal = Calendar.getInstance()
-    val today = cal.get(Calendar.YEAR) to cal.get(Calendar.DAY_OF_YEAR)
-    cal.timeInMillis = ms
-    val sameDay = today == (cal.get(Calendar.YEAR) to cal.get(Calendar.DAY_OF_YEAR))
-    val pattern = if (sameDay) "HH:mm" else "dd/MM HH:mm"
-    return SimpleDateFormat(pattern, PT_BR).format(Date(ms))
+    val dt = Instant.ofEpochMilli(ms).atZone(ZONE)
+    val pattern = if (dt.toLocalDate() == LocalDate.now(ZONE)) TIME_FMT else DAY_TIME_FMT
+    return pattern.format(dt)
 }
 
-fun formatDateTime(ms: Long): String = SimpleDateFormat("dd/MM/yyyy HH:mm", PT_BR).format(Date(ms))
+fun formatDateTime(ms: Long): String = DATE_TIME_FMT.format(Instant.ofEpochMilli(ms).atZone(ZONE))
 
-fun formatDate(ms: Long): String = SimpleDateFormat("dd/MM/yyyy", PT_BR).format(Date(ms))
+fun formatDate(ms: Long): String = DATE_FMT.format(Instant.ofEpochMilli(ms).atZone(ZONE))
 
-private fun dayKey(ms: Long): String = SimpleDateFormat("yyyyMMdd", PT_BR).format(Date(ms))
+private fun epochDay(ms: Long): Long = Instant.ofEpochMilli(ms).atZone(ZONE).toLocalDate().toEpochDay()
 
-fun isSameDay(a: Long, b: Long): Boolean = dayKey(a) == dayKey(b)
+fun isSameDay(a: Long, b: Long): Boolean = epochDay(a) == epochDay(b)
 
 /** Rótulo do separador de data: "Hoje", "Ontem", "25 de dezembro" ou "25/12/2025". */
 fun formatDayLabel(ms: Long): String {
-    val now = Calendar.getInstance()
-    val yesterday = (now.clone() as Calendar).apply { add(Calendar.DAY_OF_YEAR, -1) }
-    val key = dayKey(ms)
-    return when (key) {
-        dayKey(now.timeInMillis) -> "Hoje"
-        dayKey(yesterday.timeInMillis) -> "Ontem"
-        else -> {
-            val cal = Calendar.getInstance().apply { timeInMillis = ms }
-            if (cal.get(Calendar.YEAR) == now.get(Calendar.YEAR)) {
-                SimpleDateFormat("dd 'de' MMMM", PT_BR).format(Date(ms))
-            } else {
-                formatDate(ms)
-            }
-        }
+    val date = Instant.ofEpochMilli(ms).atZone(ZONE).toLocalDate()
+    val today = LocalDate.now(ZONE)
+    return when (date) {
+        today -> "Hoje"
+        today.minusDays(1) -> "Ontem"
+        else -> if (date.year == today.year) DAY_MONTH_FMT.format(date) else DATE_FMT.format(date)
     }
 }
 

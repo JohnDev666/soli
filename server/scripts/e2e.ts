@@ -194,6 +194,48 @@ check("mensagem só com imagem", withImage.status === 201 && withImage.json.mess
 const evil = await api("POST", `/channels/${channelId}/messages`, adminToken, { attachmentUrl: "https://evil.example/x.png" });
 check("rejeita anexo externo", evil.status === 400);
 
+// Editar mensagens e reações (0.7.0)
+const toEdit = await api("POST", `/channels/${channelId}/messages`, adminToken, { content: "editável" });
+check("mensagem criada já traz lista de reações vazia", toEdit.status === 201 && Array.isArray(toEdit.json.message.reactions) && toEdit.json.message.reactions.length === 0, toEdit.json);
+const notAuthorEdit = await api("PATCH", `/messages/${toEdit.json.message.id}`, userToken, { content: "hack" });
+check("outro membro não edita mensagem alheia", notAuthorEdit.status === 403, notAuthorEdit.json);
+const emptyEdit = await api("PATCH", `/messages/${toEdit.json.message.id}`, adminToken, { content: "   " });
+check("edição vazia é rejeitada", emptyEdit.status === 400, emptyEdit.json);
+sock.events.length = 0;
+const edited = await api("PATCH", `/messages/${toEdit.json.message.id}`, adminToken, { content: "editada!" });
+check("autor edita a própria mensagem", edited.status === 200 && edited.json.message.content === "editada!" && typeof edited.json.message.editedAt === "number", edited.json);
+const evEdit = await waitFor(sock.events, (e) => e.type === "message.update" && e.data.id === toEdit.json.message.id && e.data.content === "editada!");
+check("edição chega em tempo real", !!evEdit);
+sock.events.length = 0;
+const react1 = await api("POST", `/messages/${toEdit.json.message.id}/reactions`, adminToken, { emoji: "👍" });
+check(
+  "adiciona reação",
+  react1.status === 200 &&
+    react1.json.message.reactions.length === 1 &&
+    react1.json.message.reactions[0].emoji === "👍" &&
+    react1.json.message.reactions[0].userIds.includes(admin.json.user.id),
+  react1.json,
+);
+const react2 = await api("POST", `/messages/${toEdit.json.message.id}/reactions`, userToken, { emoji: "👍" });
+check("duas pessoas reagem com o mesmo emoji", react2.status === 200 && react2.json.message.reactions[0].userIds.length === 2, react2.json);
+const evReact = await waitFor(sock.events, (e) => e.type === "message.update" && e.data.id === toEdit.json.message.id && e.data.reactions?.[0]?.userIds?.length === 2);
+check("reação chega em tempo real", !!evReact);
+const badReact = await api("POST", `/messages/${toEdit.json.message.id}/reactions`, userToken, { emoji: "💩" });
+check("rejeita emoji fora da lista", badReact.status === 400, badReact.json);
+const react3 = await api("POST", `/messages/${toEdit.json.message.id}/reactions`, adminToken, { emoji: "👍" });
+check(
+  "tocar de novo remove a reação",
+  react3.status === 200 &&
+    react3.json.message.reactions[0].userIds.length === 1 &&
+    !react3.json.message.reactions[0].userIds.includes(admin.json.user.id),
+  react3.json,
+);
+const historyWithReactions = await api("GET", `/channels/${channelId}/messages?limit=10`, userToken);
+const histMsg = historyWithReactions.json.messages.find((m: any) => m.id === toEdit.json.message.id);
+check("histórico traz edição e reações", histMsg?.editedAt != null && histMsg?.reactions?.[0]?.emoji === "👍", histMsg);
+const editMissing = await api("PATCH", "/messages/nao-existe", adminToken, { content: "x" });
+check("editar mensagem inexistente dá 404", editMissing.status === 404);
+
 const history = await api("GET", `/channels/${channelId}/messages?limit=10`, userToken);
 check("histórico em ordem cronológica", history.status === 200 && history.json.messages.length >= 2 &&
   history.json.messages[0].id < history.json.messages[history.json.messages.length - 1].id);
@@ -478,6 +520,8 @@ const botPaid = botMsgs.json.messages.find((m: any) => m.author.isBot && m.conte
 check("Soli Bot avisa pagamento confirmado", !!botPaid);
 const delBot = await api("DELETE", `/messages/${botWelcome.id}`, adminToken);
 check("mensagem do bot não pode ser apagada", delBot.status === 403);
+const editBot = await api("PATCH", `/messages/${botWelcome.id}`, adminToken, { content: "tentando" });
+check("mensagem do bot não pode ser editada", editBot.status === 403, editBot.json);
 const botLogin = await api("POST", "/auth/login", undefined, { login: "bot", password: "!" });
 check("conta do bot não faz login", botLogin.status === 401);
 
@@ -596,6 +640,46 @@ check(
   dmHist.status === 200 && dmHist.json.messages.length === 1 && dmHist.json.messages[0].content === "oi no privado",
   dmHist.json,
 );
+// Editar e reagir em DMs (0.7.0)
+const dmEditable = await api("POST", `/dms/${dmId}/messages`, adminToken, { content: "vou editar" });
+const dmEditWrong = await api("PATCH", `/dm-messages/${dmEditable.json.message.id}`, userToken, { content: "não" });
+check("outro participante não edita DM alheia", dmEditWrong.status === 403, dmEditWrong.json);
+sock.events.length = 0;
+const dmEdited = await api("PATCH", `/dm-messages/${dmEditable.json.message.id}`, adminToken, { content: "editada na DM" });
+check(
+  "autor edita DM",
+  dmEdited.status === 200 && dmEdited.json.message.content === "editada na DM" && dmEdited.json.message.editedAt != null,
+  dmEdited.json,
+);
+const dmEvEdit = await waitFor(
+  sock.events,
+  (e) => e.type === "dm.message.update" && e.data.id === dmEditable.json.message.id && e.data.content === "editada na DM",
+);
+check("edição de DM chega em tempo real", !!dmEvEdit);
+sock.events.length = 0;
+const dmReact = await api("POST", `/dm-messages/${dmEditable.json.message.id}/reactions`, userToken, { emoji: "🔥" });
+check(
+  "reação em DM",
+  dmReact.status === 200 &&
+    dmReact.json.message.reactions[0]?.emoji === "🔥" &&
+    dmReact.json.message.reactions[0].userIds.includes(user.json.user.id),
+  dmReact.json,
+);
+const dmEvReact = await waitFor(
+  adminSock.events,
+  (e) => e.type === "dm.message.update" && e.data.id === dmEditable.json.message.id && e.data.reactions?.[0]?.emoji === "🔥",
+);
+check("reação de DM chega em tempo real", !!dmEvReact);
+const dmHistEdited = await api("GET", `/dms/${dmId}/messages`, userToken);
+const dmHistMsg = dmHistEdited.json.messages.find((m: any) => m.id === dmEditable.json.message.id);
+check("histórico de DM traz edição e reação", dmHistMsg?.content === "editada na DM" && dmHistMsg?.reactions?.[0]?.emoji === "🔥", dmHistMsg);
+const dmFreeReact = await api("POST", `/dm-messages/${dmEditable.json.message.id}/reactions`, freeToken, { emoji: "👍" });
+check("estranho não reage em DM", dmFreeReact.status === 403);
+const dmReactionToggleOff = await api("POST", `/dm-messages/${dmEditable.json.message.id}/reactions`, userToken, { emoji: "🔥" });
+check("reação em DM pode ser removida", dmReactionToggleOff.status === 200 && dmReactionToggleOff.json.message.reactions.length === 0, dmReactionToggleOff.json);
+// Remove a mensagem extra para os testes seguintes continuarem vendo "oi no privado" como última.
+await api("DELETE", `/dm-messages/${dmEditable.json.message.id}`, adminToken);
+
 const dmFreeRead = await api("GET", `/dms/${dmId}/messages`, freeToken);
 check("estranho não lê a DM", dmFreeRead.status === 403);
 const dmFreeSend = await api("POST", `/dms/${dmId}/messages`, freeToken, { content: "intruso" });

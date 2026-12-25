@@ -6,12 +6,15 @@ import androidx.compose.foundation.horizontalScroll
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
+import androidx.compose.foundation.layout.ExperimentalLayoutApi
 import androidx.compose.foundation.layout.PaddingValues
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.Spacer
+import androidx.compose.foundation.layout.WindowInsets
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
+import androidx.compose.foundation.layout.isImeVisible
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.width
@@ -491,6 +494,7 @@ private fun RequestsSection(
     }
 }
 
+@OptIn(ExperimentalLayoutApi::class)
 @Composable
 private fun DmChat(state: UiState, vm: AppViewModel, dm: DmConversation) {
     val other = dm.user ?: return
@@ -502,7 +506,13 @@ private fun DmChat(state: UiState, vm: AppViewModel, dm: DmConversation) {
 
     LaunchedEffect(lastId, dm.id) {
         if (lastId != null && state.dmMessages.isNotEmpty()) {
-            listState.animateScrollToItem(headerCount + state.dmMessages.size - 1)
+            listState.scrollToItem(headerCount + state.dmMessages.size - 1)
+        }
+    }
+    val imeVisible = WindowInsets.isImeVisible
+    LaunchedEffect(imeVisible) {
+        if (imeVisible && state.dmMessages.isNotEmpty()) {
+            listState.scrollToItem(headerCount + state.dmMessages.size - 1)
         }
     }
     val atBottom by remember { derivedStateOf { !listState.canScrollForward } }
@@ -585,20 +595,27 @@ private fun DmChat(state: UiState, vm: AppViewModel, dm: DmConversation) {
                             (msg.createdAt - prev.createdAt) > 5 * 60_000
                         Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
                             if (showDate) DaySeparator(formatDayLabel(msg.createdAt))
+                            val mine = msg.author.id == state.user?.id
                             MessageRow(
                                 author = msg.author,
                                 content = msg.content,
                                 attachmentUrl = msg.attachmentUrl,
                                 createdAt = msg.createdAt,
                                 baseUrl = state.baseUrl,
-                                isMine = msg.author.id == state.user?.id,
-                                canDelete = msg.author.id == state.user?.id,
+                                isMine = mine,
+                                canDelete = mine,
                                 showHeader = showHeader,
                                 pending = msg.pending,
                                 failed = msg.failed,
                                 localImage = msg.localImage,
+                                editedAt = msg.editedAt,
+                                reactions = msg.reactions,
+                                myId = state.user?.id,
+                                canEdit = mine,
                                 onDelete = { vm.deleteDmMessage(msg.id) },
                                 onRetry = { vm.retryDmMessage(msg.id) },
+                                onEdit = { vm.editDmMessage(msg.id, it) },
+                                onReaction = { vm.toggleDmReaction(msg.id, it) },
                             )
                         }
                     }

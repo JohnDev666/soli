@@ -8,22 +8,27 @@ import androidx.compose.animation.fadeIn
 import androidx.compose.animation.fadeOut
 import androidx.compose.animation.scaleIn
 import androidx.compose.animation.scaleOut
+import androidx.compose.foundation.BorderStroke
 import androidx.compose.foundation.ExperimentalFoundationApi
 import androidx.compose.foundation.Image
 import androidx.compose.foundation.background
 import androidx.compose.foundation.border
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.combinedClickable
+import androidx.compose.foundation.horizontalScroll
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
+import androidx.compose.foundation.layout.ExperimentalLayoutApi
 import androidx.compose.foundation.layout.PaddingValues
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.Spacer
+import androidx.compose.foundation.layout.WindowInsets
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
 import androidx.compose.foundation.layout.heightIn
+import androidx.compose.foundation.layout.isImeVisible
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.width
@@ -48,6 +53,7 @@ import androidx.compose.material.icons.filled.ChevronRight
 import androidx.compose.material.icons.filled.Close
 import androidx.compose.material.icons.filled.ContentCopy
 import androidx.compose.material.icons.filled.Delete
+import androidx.compose.material.icons.filled.Edit
 import androidx.compose.material.icons.filled.ErrorOutline
 import androidx.compose.material.icons.filled.KeyboardArrowDown
 import androidx.compose.material.icons.filled.Refresh
@@ -99,12 +105,15 @@ import androidx.compose.ui.platform.LocalHapticFeedback
 import androidx.compose.ui.text.font.FontFamily
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.unit.dp
+import androidx.compose.ui.unit.sp
 import app.soli.android.data.Author
 import app.soli.android.data.Channel
 import app.soli.android.data.ChannelOverwrite
 import app.soli.android.data.ChannelPerms
 import app.soli.android.data.Guild
 import app.soli.android.data.Member
+import app.soli.android.data.REACTION_EMOJIS
+import app.soli.android.data.Reaction
 import app.soli.android.data.Role
 import coil.compose.AsyncImage
 import kotlinx.coroutines.launch
@@ -378,16 +387,28 @@ private fun EmptyGuilds(onCreate: () -> Unit, onJoin: () -> Unit) {
     }
 }
 
+@OptIn(ExperimentalLayoutApi::class)
 @Composable
 private fun MessageList(state: UiState, vm: AppViewModel, modifier: Modifier = Modifier) {
     val listState = rememberLazyListState()
     val scope = rememberCoroutineScope()
     val guild = state.guilds.firstOrNull { it.id == state.selectedGuildId }
+    val guildChannel = guild?.channels?.firstOrNull { it.id == state.selectedChannelId }
+    val channelPerms = guildChannel?.permissions ?: 0
+    val canSend = (channelPerms and ChannelPerms.SEND) != 0
     val headerCount = if (state.hasMoreMessages && state.messages.isNotEmpty()) 1 else 0
     val lastId = state.messages.lastOrNull()?.id
+    // Pular direto para o fim (sem animação) evita engasgos ao abrir o canal ou receber mensagens.
     LaunchedEffect(lastId, state.selectedChannelId) {
         if (lastId != null && state.messages.isNotEmpty()) {
-            listState.animateScrollToItem(headerCount + state.messages.size - 1)
+            listState.scrollToItem(headerCount + state.messages.size - 1)
+        }
+    }
+    // Ao abrir o teclado, mantém a conversa no fim para o campo e as últimas mensagens ficarem visíveis.
+    val imeVisible = WindowInsets.isImeVisible
+    LaunchedEffect(imeVisible) {
+        if (imeVisible && state.messages.isNotEmpty()) {
+            listState.scrollToItem(headerCount + state.messages.size - 1)
         }
     }
     val atBottom by remember { derivedStateOf { !listState.canScrollForward } }
@@ -446,14 +467,20 @@ private fun MessageList(state: UiState, vm: AppViewModel, modifier: Modifier = M
                             isMine = msg.author.id == state.user?.id,
                             canDelete = !msg.author.isBot &&
                                 (msg.author.id == state.user?.id ||
-                                    ((guild?.channels?.firstOrNull { it.id == state.selectedChannelId }?.permissions ?: 0) and
-                                        ChannelPerms.MANAGE) != 0),
+                                    (channelPerms and ChannelPerms.MANAGE) != 0),
                             showHeader = showHeader,
                             pending = msg.pending,
                             failed = msg.failed,
                             localImage = msg.localImage,
+                            editedAt = msg.editedAt,
+                            reactions = msg.reactions,
+                            myId = state.user?.id,
+                            canEdit = msg.author.id == state.user?.id && !msg.author.isBot,
+                            canReact = canSend,
                             onDelete = { vm.deleteMessage(msg.id) },
                             onRetry = { vm.retryMessage(msg.id) },
+                            onEdit = { vm.editMessage(msg.id, it) },
+                            onReaction = { vm.toggleReaction(msg.id, it) },
                         )
                     }
                 }
@@ -522,14 +549,24 @@ fun MessageRow(
     pending: Boolean = false,
     failed: Boolean = false,
     localImage: ByteArray? = null,
+    editedAt: Long? = null,
+    reactions: List<Reaction> = emptyList(),
+    myId: String? = null,
+    canEdit: Boolean = false,
+    canReact: Boolean = true,
     onDelete: () -> Unit = {},
     onRetry: () -> Unit = {},
+    onEdit: (String) -> Unit = {},
+    onReaction: (String) -> Unit = {},
 ) {
     val haptic = LocalHapticFeedback.current
     val context = LocalContext.current
     var menuOpen by remember { mutableStateOf(false) }
     var confirmDelete by remember { mutableStateOf(false) }
     var showImage by remember { mutableStateOf(false) }
+    var editOpen by remember { mutableStateOf(false) }
+    val timeLabel = remember(createdAt) { formatTime(createdAt) }
+    val canInteract = !pending && !failed && canReact
 
     val imageUrl = attachmentUrl?.let { baseUrl + it }
     val bubbleShape = if (isMine) {
@@ -593,10 +630,17 @@ fun MessageRow(
                         }
                     }
                     Text(
-                        text = formatTime(createdAt),
+                        text = timeLabel,
                         style = MaterialTheme.typography.labelSmall,
                         color = MaterialTheme.colorScheme.onSurfaceVariant,
                     )
+                    if (editedAt != null) {
+                        Text(
+                            text = "(editada)",
+                            style = MaterialTheme.typography.labelSmall,
+                            color = MaterialTheme.colorScheme.onSurfaceVariant,
+                        )
+                    }
                 }
             }
 
@@ -640,38 +684,118 @@ fun MessageRow(
                     }
                 }
 
-                DropdownMenu(expanded = menuOpen, onDismissRequest = { menuOpen = false }) {
-                    if (content.isNotBlank()) {
-                        DropdownMenuItem(
-                            text = { Text("Copiar texto") },
-                            leadingIcon = { Icon(Icons.Default.ContentCopy, null) },
-                            onClick = {
-                                menuOpen = false
-                                copyToClipboard(context, "Mensagem", content)
-                            },
-                        )
+                // Só monta o menu quando está aberto (antes era criado para cada mensagem da lista).
+                if (menuOpen) {
+                    DropdownMenu(expanded = true, onDismissRequest = { menuOpen = false }) {
+                        if (canInteract) {
+                            Row(
+                                modifier = Modifier.padding(horizontal = 6.dp),
+                                horizontalArrangement = Arrangement.spacedBy(2.dp),
+                            ) {
+                                REACTION_EMOJIS.forEach { emoji ->
+                                    val mine = myId != null &&
+                                        reactions.firstOrNull { it.emoji == emoji }?.userIds?.contains(myId) == true
+                                    Box(
+                                        modifier = Modifier
+                                            .size(36.dp)
+                                            .clip(CircleShape)
+                                            .background(
+                                                if (mine) MaterialTheme.colorScheme.primary.copy(alpha = 0.2f)
+                                                else Color.Transparent,
+                                            )
+                                            .clickable {
+                                                menuOpen = false
+                                                onReaction(emoji)
+                                            },
+                                        contentAlignment = Alignment.Center,
+                                    ) {
+                                        Text(emoji, fontSize = 19.sp)
+                                    }
+                                }
+                            }
+                            HorizontalDivider()
+                        }
+                        if (content.isNotBlank()) {
+                            DropdownMenuItem(
+                                text = { Text("Copiar texto") },
+                                leadingIcon = { Icon(Icons.Default.ContentCopy, null) },
+                                onClick = {
+                                    menuOpen = false
+                                    copyToClipboard(context, "Mensagem", content)
+                                },
+                            )
+                        }
+                        if (canEdit && !pending && !failed) {
+                            DropdownMenuItem(
+                                text = { Text("Editar") },
+                                leadingIcon = { Icon(Icons.Default.Edit, null) },
+                                onClick = {
+                                    menuOpen = false
+                                    editOpen = true
+                                },
+                            )
+                        }
+                        if (failed) {
+                            DropdownMenuItem(
+                                text = { Text("Tentar de novo") },
+                                leadingIcon = { Icon(Icons.Default.Refresh, null) },
+                                onClick = {
+                                    menuOpen = false
+                                    onRetry()
+                                },
+                            )
+                        }
+                        if (canDelete && !pending) {
+                            DropdownMenuItem(
+                                text = { Text("Apagar", color = MaterialTheme.colorScheme.error) },
+                                leadingIcon = {
+                                    Icon(Icons.Default.Delete, null, tint = MaterialTheme.colorScheme.error)
+                                },
+                                onClick = {
+                                    menuOpen = false
+                                    confirmDelete = true
+                                },
+                            )
+                        }
                     }
-                    if (failed) {
-                        DropdownMenuItem(
-                            text = { Text("Tentar de novo") },
-                            leadingIcon = { Icon(Icons.Default.Refresh, null) },
-                            onClick = {
-                                menuOpen = false
-                                onRetry()
-                            },
-                        )
-                    }
-                    if (canDelete && !pending) {
-                        DropdownMenuItem(
-                            text = { Text("Apagar", color = MaterialTheme.colorScheme.error) },
-                            leadingIcon = {
-                                Icon(Icons.Default.Delete, null, tint = MaterialTheme.colorScheme.error)
-                            },
-                            onClick = {
-                                menuOpen = false
-                                confirmDelete = true
-                            },
-                        )
+                }
+            }
+
+            if (reactions.isNotEmpty()) {
+                Row(
+                    modifier = Modifier
+                        .padding(top = 4.dp)
+                        .horizontalScroll(rememberScrollState()),
+                    horizontalArrangement = Arrangement.spacedBy(4.dp),
+                ) {
+                    reactions.forEach { reaction ->
+                        val mine = myId != null && myId in reaction.userIds
+                        Surface(
+                            color = if (mine) MaterialTheme.colorScheme.primary.copy(alpha = 0.2f)
+                            else MaterialTheme.colorScheme.surfaceContainerHigh,
+                            shape = RoundedCornerShape(50),
+                            border = if (mine) {
+                                BorderStroke(1.dp, MaterialTheme.colorScheme.primary.copy(alpha = 0.55f))
+                            } else null,
+                            modifier = Modifier
+                                .clip(RoundedCornerShape(50))
+                                .clickable(enabled = canInteract) { onReaction(reaction.emoji) },
+                        ) {
+                            Row(
+                                modifier = Modifier.padding(horizontal = 8.dp, vertical = 3.dp),
+                                verticalAlignment = Alignment.CenterVertically,
+                                horizontalArrangement = Arrangement.spacedBy(4.dp),
+                            ) {
+                                Text(reaction.emoji, fontSize = 13.sp)
+                                Text(
+                                    text = reaction.userIds.size.toString(),
+                                    style = MaterialTheme.typography.labelSmall,
+                                    fontWeight = FontWeight.SemiBold,
+                                    color = if (mine) MaterialTheme.colorScheme.primary
+                                    else MaterialTheme.colorScheme.onSurfaceVariant,
+                                )
+                            }
+                        }
                     }
                 }
             }
@@ -720,9 +844,44 @@ fun MessageRow(
             onDismiss = { confirmDelete = false },
         )
     }
+    if (editOpen) {
+        EditMessageDialog(
+            initial = content,
+            onDismiss = { editOpen = false },
+            onConfirm = { text ->
+                editOpen = false
+                onEdit(text)
+            },
+        )
+    }
     if (showImage && imageUrl != null) {
         ImageViewerDialog(url = imageUrl, onDismiss = { showImage = false })
     }
+}
+
+@Composable
+private fun EditMessageDialog(initial: String, onDismiss: () -> Unit, onConfirm: (String) -> Unit) {
+    var value by remember { mutableStateOf(initial) }
+    AlertDialog(
+        onDismissRequest = onDismiss,
+        title = { Text("Editar mensagem") },
+        text = {
+            OutlinedTextField(
+                value = value,
+                onValueChange = { value = it },
+                modifier = Modifier.fillMaxWidth(),
+                maxLines = 6,
+                placeholder = { Text("Mensagem") },
+            )
+        },
+        confirmButton = {
+            TextButton(
+                onClick = { onConfirm(value.trim()) },
+                enabled = value.isNotBlank() && value.trim() != initial.trim(),
+            ) { Text("Salvar") }
+        },
+        dismissButton = { TextButton(onClick = onDismiss) { Text("Cancelar") } },
+    )
 }
 
 @Composable

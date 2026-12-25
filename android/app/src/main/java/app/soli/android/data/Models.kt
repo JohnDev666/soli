@@ -119,6 +119,16 @@ data class Author(
     val isBot: Boolean = false,
 )
 
+/** Reação de uma mensagem: emoji + ids de quem reagiu. */
+@Serializable
+data class Reaction(
+    val emoji: String,
+    val userIds: List<String> = emptyList(),
+)
+
+/** Emojis disponíveis para reação (mesma lista do servidor). */
+val REACTION_EMOJIS = listOf("👍", "❤️", "😂", "😮", "😢", "🔥")
+
 @Serializable
 data class Message(
     val id: String,
@@ -128,6 +138,7 @@ data class Message(
     val attachmentUrl: String? = null,
     val createdAt: Long,
     val editedAt: Long? = null,
+    val reactions: List<Reaction> = emptyList(),
     // Campos só do app (envio otimista): não vêm do servidor.
     @Transient val pending: Boolean = false,
     @Transient val failed: Boolean = false,
@@ -243,6 +254,7 @@ data class DmMessage(
     val attachmentUrl: String? = null,
     val createdAt: Long,
     val editedAt: Long? = null,
+    val reactions: List<Reaction> = emptyList(),
     // Campos só do app (envio otimista): não vêm do servidor.
     @Transient val pending: Boolean = false,
     @Transient val failed: Boolean = false,

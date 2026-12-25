@@ -7,14 +7,15 @@ export ANDROID_HOME="${ANDROID_HOME:-$HOME/android-sdk}"
 export PATH="$JAVA_HOME/bin:$PATH"
 
 cd "$ROOT/android"
-./gradlew assembleDebug --console=plain "$@"
+# Build release (assinada com a chave de debug): mais leve e fluida que a build de debug.
+./gradlew assembleRelease --console=plain "$@"
 
 # Versão declarada no build.gradle.kts (versionName / versionCode).
 VERSION="$(grep -oE 'versionName = "[^"]+"' "$ROOT/android/app/build.gradle.kts" | head -1 | cut -d'"' -f2)"
 VERSION_CODE="$(grep -oE 'versionCode = [0-9]+' "$ROOT/android/app/build.gradle.kts" | head -1 | grep -oE '[0-9]+')"
 
 mkdir -p "$ROOT/dist"
-cp app/build/outputs/apk/debug/app-debug.apk "$ROOT/dist/soli-debug.apk"
+cp app/build/outputs/apk/release/app-release.apk "$ROOT/dist/soli-debug.apk"
 
 # Publica o APK para o atualizador embutido no app (GET /app/download).
 mkdir -p "$ROOT/server/data/releases"

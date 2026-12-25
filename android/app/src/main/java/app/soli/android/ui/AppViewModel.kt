@@ -29,8 +29,10 @@ import app.soli.android.data.Plan
 import app.soli.android.data.UserSearchResult
 import app.soli.android.data.SessionStore
 import app.soli.android.data.User
+import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.delay
+import kotlinx.coroutines.withContext
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
@@ -135,7 +137,11 @@ class AppViewModel(app: Application) : AndroidViewModel(app) {
             }
         }
         viewModelScope.launch {
-            gateway.events.collect { handleEvent(it) }
+            // Decodifica os eventos fora da thread principal: o chat não congela
+            // quando chega rajada de mensagens (MutableStateFlow é thread-safe).
+            gateway.events.collect { event ->
+                withContext(Dispatchers.Default) { handleEvent(event) }
+            }
         }
         viewModelScope.launch {
             gateway.connected.collect { c -> _state.update { it.copy(connected = c) } }
@@ -567,8 +573,15 @@ class AppViewModel(app: Application) : AndroidViewModel(app) {
             try {
                 val attachmentUrl = image?.let { uploadImage(it) }
                 val res = api.sendMessage(channelId, text, attachmentUrl)
-                _state.update { st -> st.copy(messages = st.messages.filterNot { it.id == localId }) }
-                appendMessage(res.message)
+                // Troca o eco local pela mensagem do servidor em uma única atualização.
+                _state.update { st ->
+                    if (st.selectedChannelId != channelId) st
+                    else {
+                        val rest = st.messages.filterNot { it.id == localId }
+                        val merged = if (rest.any { it.id == res.message.id }) rest else rest + res.message
+                        st.copy(messages = merged)
+                    }
+                }
             } catch (e: Exception) {
                 _state.update { st ->
                     st.copy(
@@ -609,6 +622,37 @@ class AppViewModel(app: Application) : AndroidViewModel(app) {
             } catch (e: Exception) {
                 showError(e)
             }
+        }
+    }
+
+    /** Edita o texto de uma mensagem própria (o servidor marca como editada). */
+    fun editMessage(id: String, content: String) {
+        val text = content.trim()
+        if (text.isEmpty()) return
+        viewModelScope.launch {
+            try {
+                replaceMessage(api.editMessage(id, text).message)
+            } catch (e: Exception) {
+                showError(e)
+            }
+        }
+    }
+
+    /** Liga/desliga a reação do usuário em uma mensagem do canal. */
+    fun toggleReaction(id: String, emoji: String) {
+        viewModelScope.launch {
+            try {
+                replaceMessage(api.toggleMessageReaction(id, emoji).message)
+            } catch (e: Exception) {
+                showError(e)
+            }
+        }
+    }
+
+    private fun replaceMessage(msg: Message) {
+        _state.update { s ->
+            if (msg.channelId != s.selectedChannelId) s
+            else s.copy(messages = s.messages.map { if (it.id == msg.id) msg else it })
         }
     }
 
@@ -840,8 +884,15 @@ class AppViewModel(app: Application) : AndroidViewModel(app) {
             try {
                 val attachmentUrl = image?.let { uploadImage(it) }
                 val res = api.sendDmMessage(dmId, text, attachmentUrl)
-                _state.update { st -> st.copy(dmMessages = st.dmMessages.filterNot { it.id == localId }) }
-                appendDmMessage(res.message)
+                _state.update { st ->
+                    var next = st
+                    if (next.openDmId == dmId) {
+                        val rest = next.dmMessages.filterNot { it.id == localId }
+                        val merged = if (rest.any { it.id == res.message.id }) rest else rest + res.message
+                        next = next.copy(dmMessages = merged)
+                    }
+                    withDmMessage(next, res.message)
+                }
             } catch (e: Exception) {
                 _state.update { st ->
                     st.copy(
@@ -874,6 +925,40 @@ class AppViewModel(app: Application) : AndroidViewModel(app) {
             } catch (e: Exception) {
                 showError(e)
             }
+        }
+    }
+
+    fun editDmMessage(id: String, content: String) {
+        val text = content.trim()
+        if (text.isEmpty()) return
+        viewModelScope.launch {
+            try {
+                replaceDmMessage(api.editDmMessage(id, text).message)
+            } catch (e: Exception) {
+                showError(e)
+            }
+        }
+    }
+
+    fun toggleDmReaction(id: String, emoji: String) {
+        viewModelScope.launch {
+            try {
+                replaceDmMessage(api.toggleDmReaction(id, emoji).message)
+            } catch (e: Exception) {
+                showError(e)
+            }
+        }
+    }
+
+    private fun replaceDmMessage(msg: DmMessage) {
+        _state.update { s ->
+            val messages =
+                if (msg.dmId == s.openDmId) s.dmMessages.map { if (it.id == msg.id) msg else it }
+                else s.dmMessages
+            val dms = s.dms.map { d ->
+                if (d.id == msg.dmId && d.lastMessage?.id == msg.id) d.copy(lastMessage = msg) else d
+            }
+            s.copy(dmMessages = messages, dms = dms)
         }
     }
 
@@ -1146,6 +1231,11 @@ class AppViewModel(app: Application) : AndroidViewModel(app) {
                     .getOrNull()?.let { appendMessage(it) }
             }
 
+            "message.update" -> {
+                runCatching { json.decodeFromJsonElement<Message>(event.data) }
+                    .getOrNull()?.let { replaceMessage(it) }
+            }
+
             "message.delete" -> {
                 val id = (event.data as? JsonObject)?.get("id")?.jsonPrimitive?.contentOrNull ?: return
                 _state.update { s -> s.copy(messages = s.messages.filterNot { it.id == id }) }
@@ -1198,6 +1288,11 @@ class AppViewModel(app: Application) : AndroidViewModel(app) {
             "dm.message.create" -> {
                 runCatching { json.decodeFromJsonElement<DmMessage>(event.data) }
                     .getOrNull()?.let { appendDmMessage(it) }
+            }
+
+            "dm.message.update" -> {
+                runCatching { json.decodeFromJsonElement<DmMessage>(event.data) }
+                    .getOrNull()?.let { replaceDmMessage(it) }
             }
 
             "dm.message.delete" -> {

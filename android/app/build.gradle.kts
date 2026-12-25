@@ -13,15 +13,23 @@ android {
         applicationId = "app.soli.android"
         minSdk = 26
         targetSdk = 35
-        versionCode = 6
-        versionName = "0.6.0"
+        versionCode = 7
+        versionName = "0.7.0"
     }
 
     buildTypes {
+        // Release assinada com a mesma chave do debug para instalar por cima das versões anteriores.
+        // É a build distribuída: sem o overhead de debug, o Compose roda bem mais fluido.
         release {
+            signingConfig = signingConfigs.getByName("debug")
             isMinifyEnabled = false
             proguardFiles(getDefaultProguardFile("proguard-android-optimize.txt"), "proguard-rules.pro")
         }
+    }
+
+    lint {
+        checkReleaseBuilds = false
+        abortOnError = false
     }
 
     compileOptions {

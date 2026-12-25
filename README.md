@@ -94,11 +94,11 @@ Garantias: só admin confirma (checado no servidor), confirmar duas vezes não d
 - Aba **Amigos** no app: busque uma pessoa pelo `@usuário` (ou nome), envie o pedido e, do outro lado, aceite ou recuse em *Pedidos recebidos*.
 - Se as duas pessoas se pedirem ao mesmo tempo, o segundo pedido **aceita automaticamente**. Quem enviou pode cancelar em *Pedidos enviados*.
 - Só amigos trocam DMs: o servidor bloqueia conversa com quem não é amigo (inclusive depois de desfazer a amizade).
-- Conversas diretas têm histórico paginado, imagens (mesmo upload e limites do plano), “digitando…”, apagar a própria mensagem e chegam em tempo real pelo WebSocket (`dm.message.create`, `dm.message.delete`, `dm.typing`).
+- Conversas diretas têm histórico paginado, imagens (mesmo upload e limites do plano), “digitando…”, apagar e **editar a própria mensagem** e chegam em tempo real pelo WebSocket (`dm.message.create`, `dm.message.update`, `dm.message.delete`, `dm.typing`).
 - A aba **Amigos** mostra um contador no ícone quando há pedidos recebidos ou DMs não lidas.
 - Contas do bot não podem ser adicionadas nem recebem DM.
 
-Rotas principais: `GET /friends`, `GET /users/search?q=`, `POST /friends/requests`, `POST /friends/requests/:id/accept`, `POST /friends/requests/:id/decline`, `DELETE /friends/:userId`, `GET /dms`, `POST /dms`, `GET/POST /dms/:id/messages`, `DELETE /dm-messages/:id`.
+Rotas principais: `GET /friends`, `GET /users/search?q=`, `POST /friends/requests`, `POST /friends/requests/:id/accept`, `POST /friends/requests/:id/decline`, `DELETE /friends/:userId`, `GET /dms`, `POST /dms`, `GET/POST /dms/:id/messages`, `PATCH /dm-messages/:id`, `POST /dm-messages/:id/reactions`, `DELETE /dm-messages/:id`.
 
 ## 6. Atualização dentro do app
 
@@ -110,12 +110,22 @@ Rotas principais: `GET /friends`, `GET /users/search?q=`, `POST /friends/request
 - `release.json` (na raiz de `server/`) é o arquivo que anuncia a versão nova: `version`, `versionCode`, `apk` e `notes` (lista por versão). O `versionCode` precisa ser maior que o do app instalado para o aviso aparecer.
 - O `scripts/build-apk.sh` copia automaticamente o APK compilado para `server/data/releases/soli-<versão>.apk` e avisa se o `release.json` ainda não anuncia a versão compilada.
 
+## 6.5. Editar mensagens e reações (0.7.0)
+
+- **Segure uma mensagem**: além de copiar/apagar, quem escreveu pode **Editar** (a mensagem ganha a marca “(editada)”) e qualquer pessoa com permissão de enviar pode **reagir** com 👍 ❤️ 😂 😮 😢 🔥.
+- Tocar em uma reação marca/remove a sua (o chip fica destacado quando você já reagiu); segurar abre a lista de emojis de novo.
+- Tudo em tempo real (`message.update` / `dm.message.update`) e funciona em canais **e nas DMs**.
+- Regras do servidor: só o autor edita (mensagens do bot, nunca), quem reage precisa de permissão de envio no canal (ou amizade na DM), e a lista de emojis é fixa para evitar abuso.
+- Rotas: `PATCH /messages/:id`, `POST /messages/:id/reactions`, `PATCH /dm-messages/:id`, `POST /dm-messages/:id/reactions`.
+
 ## 7. Compilar e instalar o app
 
 ```bash
-./scripts/build-apk.sh          # compila, copia para dist/ e publica em server/data/releases/
+./scripts/build-apk.sh          # compila (build release assinada), copia para dist/ e publica em server/data/releases/
 termux-open dist/soli-debug.apk # instala no celular (permita "apps desconhecidos" para o Termux)
 ```
+
+> Desde a 0.7.0 o `build-apk.sh` gera a variante **release** (assinada com a chave de debug, por isso instala por cima das versões anteriores). Builds de debug do Compose são bem mais pesadas no celular — a release é a que roda liso, como os apps distribuídos na loja.
 
 Pré-requisitos (já instalados neste Termux): `openjdk-21`, `aapt2`, Android SDK em `~/android-sdk` (platform 35 + build-tools 35.0.0) e Gradle 8.11.1 em `~/tools`. O `android/gradle.properties` já aponta o `aapt2` nativo do Termux (`android.aapt2FromMavenOverride`).
 
@@ -128,6 +138,8 @@ Pré-requisitos (já instalados neste Termux): `openjdk-21`, `aapt2`, Android SD
 - Cadastro/login (Argon2id, sessão de 30 dias), primeiro usuário admin
 - Servidores, canais de texto, convites, membros online
 - Mensagens em tempo real, histórico com paginação, apagar mensagem, indicador de "digitando…"
+- **Editar mensagens e reações de emoji (0.7.0)**: segure uma mensagem para editar (só o autor, com marca “(editada)”) ou reagir com 👍 ❤️ 😂 😮 😢 🔥; tocar na reação liga/desliga a sua, em canais e nas DMs, tudo em tempo real
+- **Desempenho e teclado (0.7.0)**: build release (muito mais fluida que a debug), rolagem instantânea ao abrir canal/receber mensagem, decodificação de respostas e eventos fora da thread principal, menu de mensagem e formatadores de data sem criação por mensagem, servidor sem consultas N+1 por membro; ao abrir o teclado o campo sobe junto (a barra de abas some enquanto digita) e a conversa pula para a última mensagem
 - **Cargos** com cor, atribuição a membros, limites por plano e **permissões (0.6.0)**: exceções por @todos/cargo em cada canal para ver, enviar, anexar e apagar mensagens de outros, com canal privado e “somente leitura” aplicados no servidor e no app
 - **Amigos** (busca por @usuário, pedidos, aceitar/recusar/cancelar, desfazer) e **DMs** em tempo real com imagens e “digitando…”. Na tela de Amigos há abas internas **Conversas / Amigos / Pedidos** com contadores
 - **Visual e experiência (0.5.0)**: tema **claro, escuro ou seguir o sistema** (Perfil → Aparência), cores/tipografia/formas próprias, splash com a marca, mensagens agrupadas por autor com separadores de data (Hoje/Ontem), avatar e balões com degradê, envio otimista (“enviando…” / “falhou — toque para tentar de novo”), segurar mensagem para copiar/apagar, tocar na imagem para ampliar, prévia do anexo antes de enviar, indicador “digitando…” animado, botão de ir para o fim, estados vazios e skeletons, confirmação antes de ações destrutivas e feedback “Copiado!”

@@ -9,9 +9,13 @@ import androidx.compose.foundation.background
 import androidx.compose.foundation.isSystemInDarkTheme
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
+import androidx.compose.foundation.layout.ExperimentalLayoutApi
 import androidx.compose.foundation.layout.Spacer
+import androidx.compose.foundation.layout.WindowInsets
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.height
+import androidx.compose.foundation.layout.imePadding
+import androidx.compose.foundation.layout.isImeVisible
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.shape.RoundedCornerShape
@@ -124,11 +128,15 @@ private fun Splash() {
 
 private data class Tab(val key: String, val label: String, val icon: ImageVector, val badge: Int = 0)
 
+@OptIn(ExperimentalLayoutApi::class)
 @Composable
 private fun MainScaffold(state: UiState, vm: AppViewModel) {
     var tab by rememberSaveable { mutableStateOf("chat") }
     val snackbarHostState = remember { SnackbarHostState() }
     var snackbarIsError by remember { mutableStateOf(false) }
+    // Com edge-to-edge no Android 15 o adjustResize não encolhe a tela sozinho:
+    // o imePadding sobe o conteúdo acima do teclado e a barra de abas some enquanto digita.
+    val imeVisible = WindowInsets.isImeVisible
 
     val friendsBadge = state.incomingRequests.size + state.dmUnread.values.sum()
     val tabs = buildList {
@@ -162,6 +170,9 @@ private fun MainScaffold(state: UiState, vm: AppViewModel) {
     }
 
     Scaffold(
+        modifier = Modifier
+            .fillMaxSize()
+            .imePadding(),
         snackbarHost = {
             SnackbarHost(snackbarHostState) { data ->
                 Snackbar(
@@ -175,24 +186,26 @@ private fun MainScaffold(state: UiState, vm: AppViewModel) {
             }
         },
         bottomBar = {
-            NavigationBar(containerColor = MaterialTheme.colorScheme.surface) {
-                tabs.forEach { t ->
-                    NavigationBarItem(
-                        selected = tab == t.key,
-                        onClick = { tab = t.key },
-                        icon = {
-                            if (t.badge > 0) {
-                                BadgedBox(badge = {
-                                    Badge { Text(if (t.badge > 99) "99+" else t.badge.toString()) }
-                                }) {
+            if (!imeVisible) {
+                NavigationBar(containerColor = MaterialTheme.colorScheme.surface) {
+                    tabs.forEach { t ->
+                        NavigationBarItem(
+                            selected = tab == t.key,
+                            onClick = { tab = t.key },
+                            icon = {
+                                if (t.badge > 0) {
+                                    BadgedBox(badge = {
+                                        Badge { Text(if (t.badge > 99) "99+" else t.badge.toString()) }
+                                    }) {
+                                        Icon(t.icon, contentDescription = t.label)
+                                    }
+                                } else {
                                     Icon(t.icon, contentDescription = t.label)
                                 }
-                            } else {
-                                Icon(t.icon, contentDescription = t.label)
-                            }
-                        },
-                        label = { Text(t.label) },
-                    )
+                            },
+                            label = { Text(t.label) },
+                        )
+                    }
                 }
             }
         },
