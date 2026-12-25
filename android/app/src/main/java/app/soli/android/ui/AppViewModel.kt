@@ -1,12 +1,17 @@
 package app.soli.android.ui
 
 import android.app.Application
+import android.content.Intent
+import android.net.Uri
+import androidx.core.content.FileProvider
 import androidx.lifecycle.AndroidViewModel
 import androidx.lifecycle.viewModelScope
 import androidx.lifecycle.viewmodel.initializer
 import androidx.lifecycle.viewmodel.viewModelFactory
+import app.soli.android.BuildConfig
 import app.soli.android.data.Api
 import app.soli.android.data.ApiException
+import app.soli.android.data.AppVersion
 import app.soli.android.data.Channel
 import app.soli.android.data.DEFAULT_BASE_URL
 import app.soli.android.data.DmConversation
@@ -35,7 +40,9 @@ import kotlinx.serialization.json.JsonObject
 import kotlinx.serialization.json.contentOrNull
 import kotlinx.serialization.json.decodeFromJsonElement
 import kotlinx.serialization.json.jsonPrimitive
+import java.io.File
 import java.io.IOException
+import java.security.MessageDigest
 
 data class UiState(
     val booting: Boolean = true,
@@ -64,6 +71,14 @@ data class UiState(
     val hasMoreDmMessages: Boolean = true,
     val dmTyping: String? = null,
     val dmUnread: Map<String, Int> = emptyMap(),
+    // Atualizações do app
+    val currentVersion: String = BuildConfig.VERSION_NAME,
+    val currentVersionCode: Int = BuildConfig.VERSION_CODE,
+    val updateInfo: AppVersion? = null,
+    val checkingUpdate: Boolean = false,
+    val showUpdateDialog: Boolean = false,
+    val downloadingUpdate: Boolean = false,
+    val downloadProgress: Int = 0,
     val plans: List<Plan> = emptyList(),
     val myPayments: List<Payment> = emptyList(),
     val adminPayments: List<Payment> = emptyList(),
@@ -83,6 +98,9 @@ class AppViewModel(app: Application) : AndroidViewModel(app) {
     private val typingJobs = mutableMapOf<String, Job>()
     private var dmTypingJob: Job? = null
     private var searchJob: Job? = null
+    private var updateCheckDone = false
+    val updateAvailable: Boolean
+        get() = (_state.value.updateInfo?.versionCode ?: 0) > BuildConfig.VERSION_CODE
 
     private val _state = MutableStateFlow(UiState())
     val state: StateFlow<UiState> = _state.asStateFlow()
@@ -185,6 +203,7 @@ class AppViewModel(app: Application) : AndroidViewModel(app) {
             _state.update { it.copy(user = me.user, entitlements = me.entitlements) }
             loadGuilds()
             runCatching { refreshSocial() }
+            checkForUpdate(silent = true)
         } catch (e: Exception) {
             showError(e)
         }
@@ -852,6 +871,115 @@ class AppViewModel(app: Application) : AndroidViewModel(app) {
             } catch (e: Exception) {
                 showError(e)
             }
+        }
+    }
+
+    // ------------------------------ Atualizações ----------------------------
+
+    /**
+     * Consulta /app/version e compara com a versão instalada.
+     * Na primeira verificação da sessão (ou quando chamada manualmente) abre o diálogo
+     * de atualização se houver versão mais nova.
+     */
+    fun checkForUpdate(silent: Boolean = true) {
+        if (_state.value.checkingUpdate) return
+        viewModelScope.launch {
+            _state.update { it.copy(checkingUpdate = true) }
+            try {
+                val info = api.appVersion()
+                val available = info.versionCode > BuildConfig.VERSION_CODE
+                val autoOpen = available && (!updateCheckDone || !silent)
+                _state.update { s ->
+                    s.copy(
+                        updateInfo = info,
+                        checkingUpdate = false,
+                        showUpdateDialog = if (autoOpen) true else s.showUpdateDialog,
+                        toast = if (!silent) {
+                            if (available) "Nova versão ${info.version} disponível!"
+                            else "Você já está na versão mais recente (${BuildConfig.VERSION_NAME})."
+                        } else s.toast,
+                    )
+                }
+                updateCheckDone = true
+            } catch (e: Exception) {
+                _state.update { it.copy(checkingUpdate = false) }
+                if (!silent) showError(e)
+            }
+        }
+    }
+
+    fun openUpdateDialog() {
+        if (_state.value.updateInfo == null) {
+            checkForUpdate(silent = false)
+        } else {
+            _state.update { it.copy(showUpdateDialog = true) }
+        }
+    }
+
+    fun closeUpdateDialog() {
+        _state.update { it.copy(showUpdateDialog = false) }
+    }
+
+    /** Baixa o APK novo do servidor, confere o SHA-256 e abre o instalador do Android. */
+    fun downloadAndInstallUpdate() {
+        val info = _state.value.updateInfo ?: return
+        if (_state.value.downloadingUpdate) return
+        val url = info.apkUrl
+        if (url == null) {
+            _state.update {
+                it.copy(toast = "O APK da versão ${info.version} ainda não foi publicado no servidor.")
+            }
+            return
+        }
+        val app = getApplication<Application>()
+        viewModelScope.launch {
+            _state.update { it.copy(downloadingUpdate = true, downloadProgress = 0) }
+            try {
+                val dir = File(app.cacheDir, "updates").apply { mkdirs() }
+                val file = File(dir, "soli-${info.version}.apk")
+                api.download(url, file) { pct -> _state.update { it.copy(downloadProgress = pct) } }
+                if (info.sha256 != null && !info.sha256.equals(sha256Hex(file), ignoreCase = true)) {
+                    file.delete()
+                    throw IllegalStateException("O arquivo baixado está corrompido (hash diferente). Tente de novo.")
+                }
+                _state.update {
+                    it.copy(
+                        downloadingUpdate = false,
+                        downloadProgress = 100,
+                        toast = "Download concluído. Confirme a instalação na tela que abrir.",
+                    )
+                }
+                launchInstaller(app, file)
+            } catch (e: Exception) {
+                _state.update { it.copy(downloadingUpdate = false) }
+                showError(e)
+            }
+        }
+    }
+
+    private fun sha256Hex(file: File): String {
+        val md = MessageDigest.getInstance("SHA-256")
+        file.inputStream().use { input ->
+            val buf = ByteArray(64 * 1024)
+            while (true) {
+                val n = input.read(buf)
+                if (n < 0) break
+                md.update(buf, 0, n)
+            }
+        }
+        return md.digest().joinToString("") { "%02x".format(it) }
+    }
+
+    private fun launchInstaller(app: Application, apk: File) {
+        try {
+            val uri: Uri = FileProvider.getUriForFile(app, "${app.packageName}.fileprovider", apk)
+            val intent = Intent(Intent.ACTION_VIEW).apply {
+                setDataAndType(uri, "application/vnd.android.package-archive")
+                addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION or Intent.FLAG_ACTIVITY_NEW_TASK)
+            }
+            app.startActivity(intent)
+        } catch (e: Exception) {
+            showError(IllegalStateException("Não foi possível abrir o instalador: ${e.message}"))
         }
     }
 

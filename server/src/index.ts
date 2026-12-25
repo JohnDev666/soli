@@ -1,7 +1,7 @@
 import { Hono } from "hono";
 import { cors } from "hono/cors";
 import { z } from "zod";
-import { mkdirSync } from "node:fs";
+import { mkdirSync, readFileSync } from "node:fs";
 import { join } from "node:path";
 import { BOT_ID, db } from "./db";
 import {
@@ -33,6 +33,44 @@ app.use(
 const DATA_DIR = join(import.meta.dir, "..", "data");
 const UPLOAD_DIR = join(DATA_DIR, "uploads");
 mkdirSync(UPLOAD_DIR, { recursive: true });
+
+const RELEASE_FILE = join(import.meta.dir, "..", "release.json");
+const RELEASE_DIR = join(DATA_DIR, "releases");
+mkdirSync(RELEASE_DIR, { recursive: true });
+
+interface ReleaseNote {
+  version: string;
+  date?: string;
+  items: string[];
+}
+interface ReleaseInfo {
+  version: string;
+  versionCode: number;
+  apk: string;
+  notes?: ReleaseNote[];
+}
+function readRelease(): ReleaseInfo | null {
+  try {
+    const rel = JSON.parse(readFileSync(RELEASE_FILE, "utf8"));
+    if (typeof rel?.version !== "string" || typeof rel?.versionCode !== "number") return null;
+    if (typeof rel?.apk !== "string" || !/^[A-Za-z0-9._-]+\.apk$/.test(rel.apk)) return null;
+    return rel as ReleaseInfo;
+  } catch {
+    return null;
+  }
+}
+let apkDigestCache: { key: string; sha256: string; size: number } | null = null;
+async function apkDigest(path: string) {
+  const file = Bun.file(path);
+  if (!(await file.exists())) return null;
+  const stat = await file.stat();
+  const key = `${path}:${stat.mtime.getTime()}:${stat.size}`;
+  if (apkDigestCache?.key === key) return apkDigestCache;
+  const hash = new Bun.CryptoHasher("sha256");
+  hash.update(await file.arrayBuffer());
+  apkDigestCache = { key, sha256: hash.digest("hex"), size: stat.size };
+  return apkDigestCache;
+}
 
 // ---------------------------------------------------------------------------
 // Tipos e helpers
@@ -403,6 +441,42 @@ function seedDefaultGuild(ownerId: string) {
 // ---------------------------------------------------------------------------
 
 app.get("/", (c) => c.json({ name: "Soli API", ok: true, time: now() }));
+
+// ---------------------------------------------------------------------------
+// Versão do app e atualização (APK)
+// ---------------------------------------------------------------------------
+
+/** Informações públicas da versão mais recente do app + changelog. */
+app.get("/app/version", async (c) => {
+  const rel = readRelease();
+  if (!rel) return c.json({ error: "Informações de versão indisponíveis" }, 500);
+  const digest = await apkDigest(join(RELEASE_DIR, rel.apk));
+  return c.json({
+    version: rel.version,
+    versionCode: rel.versionCode,
+    apkUrl: digest ? "/app/download" : null,
+    sizeBytes: digest?.size ?? 0,
+    sha256: digest?.sha256 ?? null,
+    notes: rel.notes ?? [],
+  });
+});
+
+/** Baixa o APK publicado da versão mais recente. */
+app.get("/app/download", async (c) => {
+  const rel = readRelease();
+  if (!rel) return c.json({ error: "Informações de versão indisponíveis" }, 500);
+  const file = Bun.file(join(RELEASE_DIR, rel.apk));
+  if (!(await file.exists())) {
+    return c.json({ error: "O APK dessa versão ainda não foi publicado no servidor" }, 404);
+  }
+  return new Response(file, {
+    headers: {
+      "Content-Type": "application/vnd.android.package-archive",
+      "Content-Disposition": `attachment; filename="${rel.apk}"`,
+      "Cache-Control": "no-store",
+    },
+  });
+});
 
 // ---------------------------------------------------------------------------
 // Autenticação

@@ -123,6 +123,32 @@ check("login por usuário", login.status === 200 && !!login.json.token);
 const noAuth = await api("GET", "/guilds");
 check("bloqueia rota sem token", noAuth.status === 401);
 
+// ---------------- Versão do app / atualização ----------------
+const ver = await api("GET", "/app/version");
+check(
+  "endpoint de versão é público e traz changelog",
+  ver.status === 200 &&
+    /^\d+\.\d+\.\d+$/.test(ver.json.version ?? "") &&
+    typeof ver.json.versionCode === "number" &&
+    Array.isArray(ver.json.notes) &&
+    ver.json.notes.length >= 1 &&
+    ver.json.notes[0].items.length >= 1,
+  ver.json,
+);
+const dl = await fetch(BASE + "/app/download");
+if (ver.json.apkUrl) {
+  const bytes = new Uint8Array(await dl.arrayBuffer());
+  const hash = new Bun.CryptoHasher("sha256").update(bytes).digest("hex");
+  check(
+    "APK publicado é baixado com tipo correto",
+    dl.status === 200 && (dl.headers.get("content-type") ?? "").includes("android.package-archive") && bytes.length > 1000,
+    { status: dl.status, type: dl.headers.get("content-type"), len: bytes.length },
+  );
+  check("tamanho e sha256 do /app/version conferem com o APK", hash === ver.json.sha256 && bytes.length === ver.json.sizeBytes);
+} else {
+  check("sem APK publicado o download responde 404", dl.status === 404, dl.status);
+}
+
 // Convite padrão "soli"
 const invite = await api("GET", "/invites/soli", userToken);
 check("consulta convite soli", invite.status === 200 && invite.json.guild.name === "Soli", invite.json);

@@ -1,0 +1,47 @@
+{
+  "version": "0.4.0",
+  "versionCode": 4,
+  "apk": "soli-0.4.0.apk",
+  "notes": [
+    {
+      "version": "0.4.0",
+      "date": "25/12/2026",
+      "items": [
+        "Atualização dentro do app: o Soli avisa quando há uma versão nova, mostra a sua versão e a mais recente.",
+        "Changelog na tela de atualização: veja o que veio em cada versão antes de baixar.",
+        "Botão \"Atualizar agora\": baixa o APK direto do servidor, confere a integridade (SHA-256) e abre o instalador do Android.",
+        "Novo card \"Aplicativo\" no Perfil com a versão instalada, verificação manual e histórico de novidades.",
+        "O script de build agora publica o APK automaticamente no servidor local (server/data/releases)."
+      ]
+    },
+    {
+      "version": "0.3.0",
+      "date": "25/12/2026",
+      "items": [
+        "Amigos: busca por @usuário, pedidos de amizade, aceitar, recusar, cancelar e desfazer.",
+        "Mensagens diretas (DMs) em tempo real com histórico paginado, imagens e indicador \"digitando…\".",
+        "Contador de pedidos recebidos e DMs não lidas na aba Amigos.",
+        "Só amigos podem trocar DMs; o histórico antigo continua legível depois de desfazer a amizade."
+      ]
+    },
+    {
+      "version": "0.2.0",
+      "date": "25/12/2026",
+      "items": [
+        "Cargos com cores: criar, apagar e atribuir cargos aos membros do servidor.",
+        "Conta oficial \"Soli Bot\" com boas-vindas, confirmação de pagamento e lembretes de renovação/expiração do Soli+.",
+        "Novos limites: plano gratuito até 5 servidores e 20 cargos por servidor; Soli+ até 25 servidores e 200 cargos.",
+        "Textos neutros: o app não cita mais um banco específico, funciona com Pix de qualquer banco."
+      ]
+    },
+    {
+      "version": "0.1.0",
+      "date": "25/12/2026",
+      "items": [
+        "Primeira versão: app Android nativo com cadastro/login, servidores, canais e mensagens em tempo real.",
+        "Loja Soli+ com pagamento via Pix manual (QR Code e copia-e-cola) e confirmação pelo administrador.",
+        "Upload de imagens, convites, tema escuro e ícone próprios."
+      ]
+    }
+  ]
+}

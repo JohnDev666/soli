@@ -123,6 +123,54 @@ class Api {
     suspend fun removeRole(guildId: String, userId: String, roleId: String): MemberRolesResponse =
         json.decodeFromString(call("DELETE", "/guilds/$guildId/members/$userId/roles/$roleId"))
 
+    // ---------------------------- Atualizações ------------------------------
+
+    suspend fun appVersion(): AppVersion = get("/app/version")
+
+    /** Baixa um arquivo do servidor (ex.: o APK novo) para [dest], informando o progresso (0..100). */
+    suspend fun download(url: String, dest: java.io.File, onProgress: (Int) -> Unit): Long =
+        withContext(Dispatchers.IO) {
+            val full = if (url.startsWith("http://") || url.startsWith("https://")) url else baseUrl + url
+            val request = Request.Builder().url(full).build()
+            client.newCall(request).execute().use { res ->
+                if (!res.isSuccessful) throw ApiException(res.code, "Falha no download (erro ${res.code})")
+                val body = res.body ?: throw ApiException(res.code, "Resposta vazia do servidor")
+                val total = body.contentLength()
+                dest.parentFile?.mkdirs()
+                val tmp = java.io.File(dest.parentFile, dest.name + ".part")
+                var lastPct = -1
+                body.byteStream().use { input ->
+                    tmp.outputStream().use { output ->
+                        val buf = ByteArray(64 * 1024)
+                        var readTotal = 0L
+                        while (true) {
+                            val n = input.read(buf)
+                            if (n < 0) break
+                            output.write(buf, 0, n)
+                            readTotal += n
+                            if (total > 0) {
+                                val pct = ((readTotal * 100) / total).toInt().coerceIn(0, 100)
+                                if (pct != lastPct) {
+                                    lastPct = pct
+                                    onProgress(pct)
+                                }
+                            }
+                        }
+                    }
+                }
+                if (tmp.length() == 0L) {
+                    tmp.delete()
+                    throw ApiException(500, "O arquivo baixado está vazio")
+                }
+                if (dest.exists()) dest.delete()
+                if (!tmp.renameTo(dest)) {
+                    tmp.copyTo(dest, overwrite = true)
+                    tmp.delete()
+                }
+                dest.length()
+            }
+        }
+
     // ---------------------------- Amigos e DMs ------------------------------
 
     suspend fun friends(): FriendsResponse = get("/friends")

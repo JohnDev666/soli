@@ -23,7 +23,9 @@ import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.OutlinedButton
 import androidx.compose.material3.Surface
 import androidx.compose.material3.Text
+import androidx.compose.material3.TextButton
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.text.font.FontWeight
@@ -102,6 +104,53 @@ fun ProfileScreen(state: UiState, vm: AppViewModel) {
             }
         }
 
+        val updateAvailable = isUpdateAvailable(state)
+        val latest = state.updateInfo
+        LaunchedEffect(Unit) {
+            if (latest == null && !state.checkingUpdate) vm.checkForUpdate(silent = true)
+        }
+        Card(colors = CardDefaults.cardColors(containerColor = MaterialTheme.colorScheme.surfaceVariant)) {
+            Column(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .padding(14.dp),
+                verticalArrangement = Arrangement.spacedBy(6.dp),
+            ) {
+                Text("Aplicativo", fontWeight = FontWeight.SemiBold)
+                Text(
+                    text = "Versão instalada: ${state.currentVersion} (código ${state.currentVersionCode})",
+                    style = MaterialTheme.typography.bodySmall,
+                )
+                Text(
+                    text = when {
+                        state.checkingUpdate -> "Verificando atualizações…"
+                        latest == null -> "Não foi possível verificar atualizações agora."
+                        updateAvailable -> "Nova versão ${latest.version} disponível no servidor."
+                        else -> "Você está na versão mais recente (${latest.version})."
+                    },
+                    style = MaterialTheme.typography.bodySmall,
+                    color = if (updateAvailable) MaterialTheme.colorScheme.secondary
+                    else MaterialTheme.colorScheme.onSurfaceVariant,
+                    fontWeight = if (updateAvailable) FontWeight.SemiBold else FontWeight.Normal,
+                )
+                Row(
+                    horizontalArrangement = Arrangement.spacedBy(8.dp),
+                    verticalAlignment = Alignment.CenterVertically,
+                ) {
+                    OutlinedButton(
+                        onClick = { vm.openUpdateDialog() },
+                        contentPadding = androidx.compose.foundation.layout.PaddingValues(horizontal = 12.dp, vertical = 4.dp),
+                    ) {
+                        Text(if (updateAvailable) "Ver novidades e atualizar" else "Ver novidades")
+                    }
+                    TextButton(
+                        onClick = { vm.checkForUpdate(silent = false) },
+                        enabled = !state.checkingUpdate,
+                    ) { Text("Verificar") }
+                }
+            }
+        }
+
         Card(colors = CardDefaults.cardColors(containerColor = MaterialTheme.colorScheme.surfaceVariant)) {
             Column(
                 modifier = Modifier
@@ -134,7 +183,7 @@ fun ProfileScreen(state: UiState, vm: AppViewModel) {
             Text("Sair da conta")
         }
         Text(
-            text = "Soli 0.3.0 — app nativo Android • servidor local",
+            text = "Soli ${state.currentVersion} — app nativo Android • servidor local",
             style = MaterialTheme.typography.labelSmall,
             color = MaterialTheme.colorScheme.onSurfaceVariant,
             modifier = Modifier.padding(top = 8.dp),

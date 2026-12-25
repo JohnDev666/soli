@@ -237,3 +237,22 @@ data class DmsResponse(val dms: List<DmConversation> = emptyList())
 
 @Serializable
 data class DmResponse(val dm: DmConversation)
+
+// ---------------------- Atualizações do app ---------------------------------
+
+@Serializable
+data class ReleaseNote(
+    val version: String,
+    val date: String = "",
+    val items: List<String> = emptyList(),
+)
+
+@Serializable
+data class AppVersion(
+    val version: String,
+    val versionCode: Int,
+    val apkUrl: String? = null,
+    val sizeBytes: Long = 0,
+    val sha256: String? = null,
+    val notes: List<ReleaseNote> = emptyList(),
+)

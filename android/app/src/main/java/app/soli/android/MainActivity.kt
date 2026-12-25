@@ -5,6 +5,7 @@ import androidx.activity.ComponentActivity
 import androidx.activity.compose.setContent
 import androidx.activity.enableEdgeToEdge
 import androidx.compose.foundation.layout.Box
+import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.padding
 import androidx.compose.material.icons.Icons
@@ -45,6 +46,8 @@ import app.soli.android.ui.ProfileScreen
 import app.soli.android.ui.SoliTheme
 import app.soli.android.ui.StoreScreen
 import app.soli.android.ui.UiState
+import app.soli.android.ui.UpdateBanner
+import app.soli.android.ui.UpdateDialog
 
 class MainActivity : ComponentActivity() {
     override fun onCreate(savedInstanceState: Bundle?) {
@@ -138,18 +141,23 @@ private fun MainScaffold(state: UiState, vm: AppViewModel) {
             }
         },
     ) { padding ->
-        Box(
+        Column(
             modifier = Modifier
                 .fillMaxSize()
                 .padding(padding),
         ) {
-            when (tab) {
-                "chat" -> ChatScreen(state, vm)
-                "friends" -> FriendsScreen(state, vm)
-                "store" -> StoreScreen(state, vm)
-                "admin" -> AdminScreen(state, vm)
-                else -> ProfileScreen(state, vm)
+            UpdateBanner(state, vm)
+            Box(modifier = Modifier.fillMaxSize()) {
+                when (tab) {
+                    "chat" -> ChatScreen(state, vm)
+                    "friends" -> FriendsScreen(state, vm)
+                    "store" -> StoreScreen(state, vm)
+                    "admin" -> AdminScreen(state, vm)
+                    else -> ProfileScreen(state, vm)
+                }
             }
         }
     }
+
+    UpdateDialog(state, vm)
 }

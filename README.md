@@ -93,10 +93,20 @@ Garantias: só admin confirma (checado no servidor), confirmar duas vezes não d
 
 Rotas principais: `GET /friends`, `GET /users/search?q=`, `POST /friends/requests`, `POST /friends/requests/:id/accept`, `POST /friends/requests/:id/decline`, `DELETE /friends/:userId`, `GET /dms`, `POST /dms`, `GET/POST /dms/:id/messages`, `DELETE /dm-messages/:id`.
 
-## 6. Compilar e instalar o app
+## 6. Atualização dentro do app
+
+- O servidor expõe `GET /app/version` (público): versão mais recente, `versionCode`, tamanho, SHA-256, link do APK e o **changelog** de todas as versões.
+- `GET /app/download` entrega o APK publicado em `server/data/releases/`.
+- No app, **Perfil → Aplicativo** mostra a versão instalada, a versão mais recente, um botão *Verificar* e *Ver novidades*.
+- Ao entrar (e ao abrir o Perfil) o app consulta a versão. Se houver uma mais nova, aparece uma **faixa no topo** e um diálogo com “Sua versão / Versão mais recente”, o changelog de cada versão e o botão **Atualizar agora**.
+- *Atualizar agora* baixa o APK direto do servidor (com barra de progresso), confere o SHA-256, abre o instalador do Android e o app se atualiza. Na primeira vez o Android pede permissão para “instalar apps desconhecidos” do Soli; nas próximas o instalador abre direto. Seus dados (login, servidores, conversas) são mantidos.
+- `release.json` (na raiz de `server/`) é o arquivo que anuncia a versão nova: `version`, `versionCode`, `apk` e `notes` (lista por versão). O `versionCode` precisa ser maior que o do app instalado para o aviso aparecer.
+- O `scripts/build-apk.sh` copia automaticamente o APK compilado para `server/data/releases/soli-<versão>.apk` e avisa se o `release.json` ainda não anuncia a versão compilada.
+
+## 7. Compilar e instalar o app
 
 ```bash
-./scripts/build-apk.sh          # compila e copia para dist/soli-debug.apk
+./scripts/build-apk.sh          # compila, copia para dist/ e publica em server/data/releases/
 termux-open dist/soli-debug.apk # instala no celular (permita "apps desconhecidos" para o Termux)
 ```
 
@@ -106,7 +116,7 @@ Pré-requisitos (já instalados neste Termux): `openjdk-21`, `aapt2`, Android SD
 - Em outro aparelho na mesma rede Wi-Fi: na tela de login toque em *Servidor* e troque para `http://IP-DO-CELULAR:8787`.
 - Na VPS (depois): troque para `https://api.seudominio.com` na mesma tela — nada mais muda.
 
-## 7. O que já funciona
+## 8. O que já funciona
 
 - Cadastro/login (Argon2id, sessão de 30 dias), primeiro usuário admin
 - Servidores, canais de texto, convites, membros online
@@ -116,9 +126,10 @@ Pré-requisitos (já instalados neste Termux): `openjdk-21`, `aapt2`, Android SD
 - Upload de imagens (PNG/JPG/GIF/WEBP; 8 MB, ou 25 MB para assinantes Soli+)
 - Loja com plano **Soli+ (R$ 9,90 / 30 dias)**, cobrança Pix manual, painel admin
 - **Soli Bot** com boas-vindas, confirmação de pagamento e lembretes de renovação/expiração
+- **Atualização dentro do app**: aviso de versão nova, changelog, download do APK pelo servidor com SHA-256 e instalador do Android
 - Tema escuro próprio, ícone próprio — 100% nativo
 
-## 8. Próximos passos
+## 9. Próximos passos
 
 - [ ] Voz (LiveKit Android SDK) e compartilhamento de tela
 - [ ] Permissões por cargo (quem apaga mensagens, quem cria canais etc.)
