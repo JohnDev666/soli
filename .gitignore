@@ -1,9 +1,0 @@
-server/node_modules/
-server/data/
-server/.env
-android/.gradle/
-android/build/
-android/app/build/
-android/local.properties
-dist/
-*.log
