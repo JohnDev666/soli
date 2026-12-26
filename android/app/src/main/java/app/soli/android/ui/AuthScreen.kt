@@ -17,6 +17,7 @@ import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.text.KeyboardOptions
 import androidx.compose.foundation.verticalScroll
 import androidx.compose.material.icons.Icons
+import androidx.compose.material.icons.filled.CloudOff
 import androidx.compose.material.icons.filled.ErrorOutline
 import androidx.compose.material.icons.filled.Visibility
 import androidx.compose.material.icons.filled.VisibilityOff
@@ -51,7 +52,7 @@ fun AuthScreen(state: UiState, vm: AppViewModel) {
     var displayName by rememberSaveable { mutableStateOf("") }
     var password by rememberSaveable { mutableStateOf("") }
     var passwordVisible by rememberSaveable { mutableStateOf(false) }
-    var serverUrl by rememberSaveable { mutableStateOf(state.baseUrl) }
+    var serverUrl by rememberSaveable(state.baseUrl) { mutableStateOf(state.baseUrl) }
     var showServer by rememberSaveable { mutableStateOf(false) }
 
     val fieldShape = RoundedCornerShape(16.dp)
@@ -160,6 +161,97 @@ fun AuthScreen(state: UiState, vm: AppViewModel) {
                 shape = fieldShape,
                 modifier = Modifier.fillMaxWidth(),
             )
+        }
+        // Manifesto: quando o endereço salvo ficou velho (túnel girou), oferece o atual.
+        val manifestUrl = state.manifest?.serverUrl?.trim().orEmpty()
+        if (showServer && manifestUrl.isNotEmpty() && manifestUrl != serverUrl.trim().trimEnd('/')) {
+            TextButton(onClick = { serverUrl = manifestUrl }) {
+                Icon(Icons.Outlined.Link, contentDescription = null, modifier = Modifier.size(16.dp))
+                Spacer(Modifier.size(6.dp))
+                Text("Usar endereço atual: $manifestUrl")
+            }
+        }
+
+        // Aviso do operador vindo do manifesto (status offline/manutenção ou mensagem).
+        state.manifest?.let { m ->
+            val statusLabel = when (m.status) {
+                "offline" -> "Servidor offline neste momento"
+                "maintenance" -> "Servidor em manutenção"
+                else -> null
+            }
+            if (statusLabel != null || !m.message.isNullOrBlank()) {
+                Surface(
+                    color = MaterialTheme.colorScheme.surfaceVariant,
+                    shape = RoundedCornerShape(12.dp),
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .padding(top = 10.dp),
+                ) {
+                    Row(
+                        modifier = Modifier.padding(horizontal = 12.dp, vertical = 10.dp),
+                        verticalAlignment = Alignment.CenterVertically,
+                        horizontalArrangement = Arrangement.spacedBy(8.dp),
+                    ) {
+                        Icon(
+                            Icons.Filled.CloudOff,
+                            contentDescription = null,
+                            tint = MaterialTheme.colorScheme.onSurfaceVariant,
+                            modifier = Modifier.size(18.dp),
+                        )
+                        Column {
+                            if (statusLabel != null) {
+                                Text(
+                                    text = statusLabel,
+                                    style = MaterialTheme.typography.labelMedium,
+                                    fontWeight = FontWeight.Bold,
+                                    color = MaterialTheme.colorScheme.onSurfaceVariant,
+                                )
+                            }
+                            if (!m.message.isNullOrBlank()) {
+                                Text(
+                                    text = m.message,
+                                    style = MaterialTheme.typography.bodySmall,
+                                    color = MaterialTheme.colorScheme.onSurfaceVariant,
+                                )
+                            }
+                        }
+                    }
+                }
+            }
+        }
+
+        // Servidor não respondeu (rede/túnel caiu): estado próprio, com retry.
+        if (state.serverOffline) {
+            Surface(
+                color = MaterialTheme.colorScheme.errorContainer,
+                shape = RoundedCornerShape(12.dp),
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .padding(top = 10.dp),
+            ) {
+                Column(Modifier.padding(horizontal = 12.dp, vertical = 10.dp)) {
+                    Row(
+                        verticalAlignment = Alignment.CenterVertically,
+                        horizontalArrangement = Arrangement.spacedBy(8.dp),
+                    ) {
+                        Icon(
+                            Icons.Filled.CloudOff,
+                            contentDescription = null,
+                            tint = MaterialTheme.colorScheme.onErrorContainer,
+                            modifier = Modifier.size(18.dp),
+                        )
+                        Text(
+                            text = "Não foi possível conectar ao servidor. Verifique a internet " +
+                                "e se o endereço está certo.",
+                            color = MaterialTheme.colorScheme.onErrorContainer,
+                            style = MaterialTheme.typography.bodySmall,
+                        )
+                    }
+                    TextButton(onClick = { vm.clearServerOffline() }) {
+                        Text("Tentar de novo")
+                    }
+                }
+            }
         }
         if (state.error != null) {
             Surface(

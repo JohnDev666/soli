@@ -34,6 +34,11 @@ class SessionStore(private val context: Context) {
         }
     }
 
+    /** Salva só o endereço (usado quando o manifesto traz o túnel novo e o token fica). */
+    suspend fun saveBaseUrl(baseUrl: String) {
+        context.dataStore.edit { it[keyBaseUrl] = baseUrl }
+    }
+
     suspend fun saveThemeMode(mode: String) {
         context.dataStore.edit { it[keyThemeMode] = mode }
     }

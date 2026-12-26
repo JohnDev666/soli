@@ -1,11 +1,15 @@
 package app.soli.android.ui
 
+import androidx.compose.foundation.background
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.layout.Arrangement
+import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.Spacer
+import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
+import androidx.compose.foundation.layout.height
 import androidx.compose.foundation.layout.heightIn
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.width
@@ -13,6 +17,7 @@ import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.verticalScroll
 import androidx.compose.material.icons.Icons
+import androidx.compose.material.icons.filled.ErrorOutline
 import androidx.compose.material.icons.filled.SystemUpdate
 import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.Button
@@ -27,7 +32,9 @@ import androidx.compose.runtime.Composable
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.text.font.FontWeight
+import androidx.compose.ui.text.style.TextAlign
 import androidx.compose.ui.unit.dp
+import app.soli.android.data.UpdateLevel
 
 /** Há uma versão mais nova no servidor do que a instalada neste app? */
 fun isUpdateAvailable(state: UiState): Boolean =
@@ -36,13 +43,15 @@ fun isUpdateAvailable(state: UiState): Boolean =
 private fun formatSize(bytes: Long): String =
     if (bytes <= 0) "" else "%.1f MB".format(bytes / 1024.0 / 1024.0)
 
-/** Faixa no topo do app avisando que há atualização. */
+/** Faixa no topo do app avisando que há atualização (opcional ou recomendada, nunca bloqueia). */
 @Composable
 fun UpdateBanner(state: UiState, vm: AppViewModel) {
     val info = state.updateInfo ?: return
     if (!isUpdateAvailable(state)) return
+    val recommended = state.updateLevel == UpdateLevel.RECOMMENDED
     Surface(
-        color = MaterialTheme.colorScheme.primaryContainer,
+        color = if (recommended) MaterialTheme.colorScheme.primaryContainer
+        else MaterialTheme.colorScheme.surfaceContainerHigh,
         modifier = Modifier
             .fillMaxWidth()
             .clickable { vm.openUpdateDialog() },
@@ -55,23 +64,26 @@ fun UpdateBanner(state: UiState, vm: AppViewModel) {
             Icon(
                 Icons.Default.SystemUpdate,
                 contentDescription = null,
-                tint = MaterialTheme.colorScheme.primary,
+                tint = if (recommended) MaterialTheme.colorScheme.primary
+                else MaterialTheme.colorScheme.onSurfaceVariant,
             )
             Column(Modifier.weight(1f)) {
                 Text(
-                    text = "Nova versão ${info.version} disponível",
+                    text = if (recommended) "Atualização recomendada: versão ${info.version}"
+                    else "Novidades na versão ${info.version}",
                     fontWeight = FontWeight.Bold,
                     style = MaterialTheme.typography.bodyMedium,
                 )
                 Text(
-                    text = "Você está na ${state.currentVersion} • toque para ver as novidades",
+                    text = "Você está na ${state.currentVersion} • toque para ver o que mudou",
                     style = MaterialTheme.typography.labelSmall,
                     color = MaterialTheme.colorScheme.onSurfaceVariant,
                 )
             }
             Text(
                 text = "Ver",
-                color = MaterialTheme.colorScheme.primary,
+                color = if (recommended) MaterialTheme.colorScheme.primary
+                else MaterialTheme.colorScheme.onSurfaceVariant,
                 fontWeight = FontWeight.Bold,
             )
         }
@@ -259,4 +271,112 @@ fun UpdateDialog(state: UiState, vm: AppViewModel) {
             }
         },
     )
+}
+
+/**
+ * Tela de atualização obrigatória: o app está abaixo da versão mínima e não
+ * pode ser usado até atualizar. Bloqueia todo o resto do aplicativo.
+ */
+@Composable
+fun MandatoryUpdateScreen(state: UiState, vm: AppViewModel) {
+    val info = state.mandatoryUpdate ?: return
+    Box(
+        modifier = Modifier
+            .fillMaxSize()
+            .background(MaterialTheme.colorScheme.background),
+    ) {
+        Column(
+            modifier = Modifier
+                .fillMaxSize()
+                .verticalScroll(rememberScrollState())
+                .padding(horizontal = 28.dp, vertical = 32.dp),
+            horizontalAlignment = Alignment.CenterHorizontally,
+            verticalArrangement = Arrangement.Center,
+        ) {
+            Icon(
+                Icons.Default.SystemUpdate,
+                contentDescription = null,
+                tint = MaterialTheme.colorScheme.error,
+                modifier = Modifier.height(56.dp),
+            )
+            Spacer(Modifier.height(14.dp))
+            Text(
+                text = "Atualização obrigatória",
+                style = MaterialTheme.typography.headlineSmall,
+                fontWeight = FontWeight.Bold,
+                textAlign = TextAlign.Center,
+            )
+            Spacer(Modifier.height(10.dp))
+            Text(
+                text = "A versão ${info.installed ?: state.currentVersion} do Soli não é mais " +
+                    "compatível com o servidor" +
+                    (info.minimum?.let { " (mínima: $it)" } ?: "") +
+                    ". Atualize para continuar usando.",
+                style = MaterialTheme.typography.bodyMedium,
+                color = MaterialTheme.colorScheme.onSurfaceVariant,
+                textAlign = TextAlign.Center,
+            )
+            info.message?.let { msg ->
+                Spacer(Modifier.height(10.dp))
+                Surface(
+                    color = MaterialTheme.colorScheme.surfaceVariant,
+                    shape = RoundedCornerShape(12.dp),
+                ) {
+                    Text(
+                        text = msg,
+                        style = MaterialTheme.typography.bodySmall,
+                        color = MaterialTheme.colorScheme.onSurfaceVariant,
+                        modifier = Modifier.padding(horizontal = 12.dp, vertical = 8.dp),
+                        textAlign = TextAlign.Center,
+                    )
+                }
+            }
+            Spacer(Modifier.height(22.dp))
+            if (state.downloadingUpdate) {
+                LinearProgressIndicator(
+                    progress = { state.downloadProgress / 100f },
+                    modifier = Modifier.fillMaxWidth(),
+                )
+                Spacer(Modifier.height(8.dp))
+                Text(
+                    text = "Baixando… ${state.downloadProgress}%",
+                    style = MaterialTheme.typography.labelMedium,
+                    color = MaterialTheme.colorScheme.onSurfaceVariant,
+                )
+            } else {
+                Button(onClick = { vm.downloadMandatoryUpdate() }, modifier = Modifier.fillMaxWidth()) {
+                    Text("Atualizar agora")
+                }
+            }
+            Spacer(Modifier.height(6.dp))
+            TextButton(onClick = { vm.retryManifest() }, enabled = !state.downloadingUpdate) {
+                Text("Já atualizei — verificar de novo")
+            }
+            if (state.error != null) {
+                Spacer(Modifier.height(8.dp))
+                Surface(
+                    color = MaterialTheme.colorScheme.errorContainer,
+                    shape = RoundedCornerShape(12.dp),
+                ) {
+                    Row(
+                        modifier = Modifier.padding(horizontal = 12.dp, vertical = 10.dp),
+                        verticalAlignment = Alignment.CenterVertically,
+                        horizontalArrangement = Arrangement.spacedBy(8.dp),
+                    ) {
+                        Icon(
+                            Icons.Default.ErrorOutline,
+                            contentDescription = null,
+                            tint = MaterialTheme.colorScheme.onErrorContainer,
+                            modifier = Modifier.height(18.dp),
+                        )
+                        Text(
+                            text = state.error,
+                            color = MaterialTheme.colorScheme.onErrorContainer,
+                            style = MaterialTheme.typography.bodySmall,
+                        )
+                    }
+                }
+            }
+        }
+    }
 }

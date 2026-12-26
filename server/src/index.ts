@@ -19,6 +19,7 @@ import { hub, websocketHandlers, type WsData } from "./gateway";
 import { buildStaticPixPayload, makeTxid } from "./pix";
 import { LIMITS, limitsFor, ownedGuildCount, roleCount } from "./limits";
 import { notifyPaymentConfirmed, notifyWelcome, runExpiryReminders } from "./bot";
+import { isVersionBelow, parseVersion } from "./version";
 import {
   ALL_PERMS,
   EVERYONE_TARGET,
@@ -41,6 +42,69 @@ app.use(
   }),
 );
 
+// ---------------------------------------------------------------------------
+// Compatibilidade de versões do cliente (manifesto central + gate no servidor)
+// ---------------------------------------------------------------------------
+
+const API_VERSION = 1;
+const CLIENT_VERSION_HEADER = "x-client-version";
+/** Rotas sempre liberadas (health check e o próprio atualizador do app). */
+const VERSION_GATE_BYPASS = new Set(["/", "/app/version", "/app/download"]);
+/**
+ * "report" (padrão): bloqueia apenas quem declara uma versão abaixo da mínima —
+ * clientes sem cabeçalho (curl, versões antigas do app) continuam passando.
+ * "strict" (env CLIENT_VERSION_ENFORCEMENT=strict): exige cabeçalho válido de todo mundo.
+ */
+const CLIENT_VERSION_ENFORCEMENT = process.env.CLIENT_VERSION_ENFORCEMENT === "strict" ? "strict" : "report";
+
+/** Corpo 426 que o app interpreta para abrir a tela de atualização obrigatória. */
+function upgradeRequired(c: { json: (body: unknown, status: 426) => Response }, declared: string | null, rel: ReleaseInfo | null) {
+  const minimum = rel?.minimumClientVersion?.trim() ?? "";
+  return c.json(
+    {
+      error:
+        "Atualização obrigatória: esta versão do app não é mais compatível com o servidor. " +
+        "Toque em \"Atualizar agora\" para continuar usando o Soli.",
+      code: "upgrade_required",
+      installedClientVersion: declared,
+      minimumClientVersion: minimum || null,
+      latestClientVersion: rel?.version ?? null,
+      updateUrl: "/app/download",
+    },
+    426,
+  );
+}
+
+/**
+ * O servidor NÃO confia só na verificação do app: toda requisição declara a versão
+ * do cliente (X-Client-Version) e versões abaixo de release.json:minimumClientVersion
+ * recebem 426 Upgrade Required — exceto nas rotas de atualização, que ficam abertas
+ * para o cliente conseguir se atualizar.
+ */
+app.use(async (c, next) => {
+  if (VERSION_GATE_BYPASS.has(c.req.path)) return next();
+  const rel = readRelease();
+  const minimum = rel?.minimumClientVersion?.trim() ?? "";
+  const declared = c.req.header(CLIENT_VERSION_HEADER) ?? null;
+
+  if (declared === null) {
+    if (CLIENT_VERSION_ENFORCEMENT === "strict" && parseVersion(minimum)) {
+      return upgradeRequired(c, null, rel);
+    }
+    return next();
+  }
+  if (parseVersion(declared) === null) {
+    // Cabeçalho inválido: no modo padrão deixamos passar (ferramentas/scripts);
+    // no modo strict, exigimos uma versão legível.
+    if (CLIENT_VERSION_ENFORCEMENT === "strict") return upgradeRequired(c, declared, rel);
+    return next();
+  }
+  if (parseVersion(minimum) && isVersionBelow(declared, minimum)) {
+    return upgradeRequired(c, declared, rel);
+  }
+  return next();
+});
+
 const DATA_DIR = join(import.meta.dir, "..", "data");
 const UPLOAD_DIR = join(DATA_DIR, "uploads");
 mkdirSync(UPLOAD_DIR, { recursive: true });
@@ -58,6 +122,10 @@ interface ReleaseInfo {
   version: string;
   versionCode: number;
   apk: string;
+  /** Versão mínima compatível do app (abaixo disso o servidor responde 426). */
+  minimumClientVersion?: string;
+  /** Versão a partir da qual a atualização é "recomendada" (não obrigatória). */
+  recommendedClientVersion?: string;
   notes?: ReleaseNote[];
 }
 function readRelease(): ReleaseInfo | null {
@@ -562,6 +630,9 @@ app.get("/app/version", async (c) => {
     sizeBytes: digest?.size ?? 0,
     sha256: digest?.sha256 ?? null,
     notes: rel.notes ?? [],
+    apiVersion: API_VERSION,
+    minimumClientVersion: rel.minimumClientVersion?.trim() || null,
+    recommendedClientVersion: rel.recommendedClientVersion?.trim() || null,
   });
 });
 

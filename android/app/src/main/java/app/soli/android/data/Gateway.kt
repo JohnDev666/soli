@@ -1,5 +1,6 @@
 package app.soli.android.data
 
+import app.soli.android.BuildConfig
 import kotlinx.coroutines.flow.MutableSharedFlow
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.SharedFlow
@@ -49,7 +50,10 @@ class Gateway(private val api: Api) {
         val wsUrl = api.baseUrl
             .replaceFirst("http://", "ws://")
             .replaceFirst("https://", "wss://") + "/gateway?token=" + token
-        val request = Request.Builder().url(wsUrl).build()
+        val request = Request.Builder()
+            .url(wsUrl)
+            .header("X-Client-Version", BuildConfig.VERSION_NAME)
+            .build()
         ws = client.newWebSocket(request, object : WebSocketListener() {
             override fun onOpen(webSocket: WebSocket, response: Response) {
                 _connected.value = true

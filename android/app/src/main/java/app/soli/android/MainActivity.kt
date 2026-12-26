@@ -64,6 +64,7 @@ import app.soli.android.ui.StoreScreen
 import app.soli.android.ui.UiState
 import app.soli.android.ui.UpdateBanner
 import app.soli.android.ui.UpdateDialog
+import app.soli.android.ui.MandatoryUpdateScreen
 
 class MainActivity : ComponentActivity() {
     override fun onCreate(savedInstanceState: Bundle?) {
@@ -93,6 +94,8 @@ class MainActivity : ComponentActivity() {
 private fun SoliApp(state: UiState, vm: AppViewModel) {
     when {
         state.booting -> Splash()
+        // Abaixo da versão mínima: bloqueia tudo até atualizar.
+        state.mandatoryUpdate != null -> MandatoryUpdateScreen(state, vm)
         state.user == null -> AuthScreen(state, vm)
         else -> MainScaffold(state, vm)
     }

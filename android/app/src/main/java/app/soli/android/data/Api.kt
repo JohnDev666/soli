@@ -1,5 +1,6 @@
 package app.soli.android.data
 
+import app.soli.android.BuildConfig
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.withContext
 import kotlinx.serialization.decodeFromString
@@ -12,7 +13,19 @@ import okhttp3.Request
 import okhttp3.RequestBody.Companion.toRequestBody
 import java.util.concurrent.TimeUnit
 
-class ApiException(val status: Int, message: String) : Exception(message)
+/**
+ * Erro da API. Em 426 Upgrade Required o corpo estruturado do servidor
+ * (código, versão mínima, versão instalada e link de atualização) vem
+ * preenchido para o app abrir a tela de atualização obrigatória.
+ */
+class ApiException(
+    val status: Int,
+    message: String,
+    val code: String? = null,
+    val minimumVersion: String? = null,
+    val installedVersion: String? = null,
+    val updateUrl: String? = null,
+) : Exception(message)
 
 /** Cliente HTTP da API do Soli. */
 class Api {
@@ -26,6 +39,12 @@ class Api {
         .connectTimeout(10, TimeUnit.SECONDS)
         .readTimeout(30, TimeUnit.SECONDS)
         .writeTimeout(60, TimeUnit.SECONDS)
+        .build()
+
+    /** Cliente curto só para o manifesto (GitHub): falha rápido quando offline. */
+    private val manifestClient = OkHttpClient.Builder()
+        .connectTimeout(6, TimeUnit.SECONDS)
+        .readTimeout(8, TimeUnit.SECONDS)
         .build()
 
     @Volatile
@@ -44,6 +63,8 @@ class Api {
     private suspend fun call(method: String, path: String, body: String? = null, auth: Boolean = true): String =
         withContext(Dispatchers.IO) {
             val builder = Request.Builder().url(baseUrl + path)
+            // O servidor valida a versão do cliente (gate 426).
+            builder.header(CLIENT_VERSION_HEADER, BuildConfig.VERSION_NAME)
             if (auth) token?.let { builder.header("Authorization", "Bearer $it") }
             when (method) {
                 "GET" -> builder.get()
@@ -52,14 +73,23 @@ class Api {
             }
             client.newCall(builder.build()).execute().use { res ->
                 val text = res.body?.string().orEmpty()
-                if (!res.isSuccessful) {
-                    val msg = runCatching { json.decodeFromString<ErrorResponse>(text).error }.getOrNull()
-                        ?: "Erro ${res.code}"
-                    throw ApiException(res.code, msg)
-                }
+                if (!res.isSuccessful) throw apiException(res, text)
                 text
             }
         }
+
+    /** Traduz uma resposta de erro em ApiException, preservando o corpo do 426. */
+    private fun apiException(res: okhttp3.Response, text: String): ApiException {
+        val body = runCatching { json.decodeFromString<ErrorBody>(text) }.getOrNull()
+        return ApiException(
+            res.code,
+            body?.error ?: "Erro ${res.code}",
+            body?.code,
+            body?.minimumClientVersion,
+            body?.installedClientVersion,
+            body?.updateUrl,
+        )
+    }
 
     /** Decodifica fora da thread principal (respostas grandes como servidores/histórico). */
     private suspend inline fun <reified T> get(path: String): T =
@@ -154,6 +184,21 @@ class Api {
     // ---------------------------- Atualizações ------------------------------
 
     suspend fun appVersion(): AppVersion = get("/app/version")
+
+    /**
+     * Busca o manifesto central (GitHub). Retorna null em qualquer problema
+     * (offline, 404, JSON inválido): indisponibilidade do manifesto NÃO
+     * classifica o app como incompatível (fallback seguro).
+     */
+    suspend fun fetchManifest(url: String = MANIFEST_URL): AppManifest? =
+        withContext(Dispatchers.IO) {
+            runCatching {
+                manifestClient.newCall(Request.Builder().url(url).build()).execute().use { res ->
+                    if (!res.isSuccessful) return@runCatching null
+                    json.decodeFromString<AppManifest>(res.body?.string().orEmpty())
+                }
+            }.getOrNull()
+        }
 
     /** Baixa um arquivo do servidor (ex.: o APK novo) para [dest], informando o progresso (0..100). */
     suspend fun download(url: String, dest: java.io.File, onProgress: (Int) -> Unit): Long =
@@ -280,14 +325,11 @@ class Api {
                 .addFormDataPart("file", filename, bytes.toRequestBody(mime.toMediaType()))
                 .build()
             val builder = Request.Builder().url(baseUrl + "/upload").post(body)
+            builder.header(CLIENT_VERSION_HEADER, BuildConfig.VERSION_NAME)
             token?.let { builder.header("Authorization", "Bearer $it") }
             client.newCall(builder.build()).execute().use { res ->
                 val text = res.body?.string().orEmpty()
-                if (!res.isSuccessful) {
-                    val msg = runCatching { json.decodeFromString<ErrorResponse>(text).error }.getOrNull()
-                        ?: "Erro ${res.code}"
-                    throw ApiException(res.code, msg)
-                }
+                if (!res.isSuccessful) throw apiException(res, text)
                 json.decodeFromString<UploadResponse>(text)
             }
         }
@@ -356,7 +398,18 @@ class Api {
     @kotlinx.serialization.Serializable
     private data class UserIdBody(val userId: String)
 
+    /** Corpo de erro do servidor (o 426 traz campos extras de compatibilidade). */
+    @kotlinx.serialization.Serializable
+    private data class ErrorBody(
+        val error: String? = null,
+        val code: String? = null,
+        val minimumClientVersion: String? = null,
+        val installedClientVersion: String? = null,
+        val updateUrl: String? = null,
+    )
+
     companion object {
+        private const val CLIENT_VERSION_HEADER = "X-Client-Version"
         private val JSON_MEDIA = "application/json; charset=utf-8".toMediaType()
     }
 }

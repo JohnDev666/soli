@@ -11,6 +11,7 @@ import androidx.lifecycle.viewmodel.viewModelFactory
 import app.soli.android.BuildConfig
 import app.soli.android.data.Api
 import app.soli.android.data.ApiException
+import app.soli.android.data.AppManifest
 import app.soli.android.data.AppVersion
 import app.soli.android.data.Author
 import app.soli.android.data.Channel
@@ -23,12 +24,15 @@ import app.soli.android.data.FriendRequest
 import app.soli.android.data.Gateway
 import app.soli.android.data.GatewayEvent
 import app.soli.android.data.Guild
+import app.soli.android.data.MandatoryUpdateInfo
 import app.soli.android.data.Message
 import app.soli.android.data.Payment
 import app.soli.android.data.Plan
+import app.soli.android.data.UpdateLevel
 import app.soli.android.data.UserSearchResult
 import app.soli.android.data.SessionStore
 import app.soli.android.data.User
+import app.soli.android.data.Version
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.delay
@@ -76,7 +80,7 @@ data class UiState(
     val hasMoreDmMessages: Boolean = true,
     val dmTyping: String? = null,
     val dmUnread: Map<String, Int> = emptyMap(),
-    // Atualizações do app
+    // Atualizações e compatibilidade do app
     val currentVersion: String = BuildConfig.VERSION_NAME,
     val currentVersionCode: Int = BuildConfig.VERSION_CODE,
     val updateInfo: AppVersion? = null,
@@ -84,6 +88,16 @@ data class UiState(
     val showUpdateDialog: Boolean = false,
     val downloadingUpdate: Boolean = false,
     val downloadProgress: Int = 0,
+    /** Manifesto central (GitHub): endereço atual do servidor + regras de versão. */
+    val manifest: AppManifest? = null,
+    /** true depois de tentar buscar o manifesto (mesmo que tenha falhado). */
+    val manifestChecked: Boolean = false,
+    /** Nível da atualização diante de latest/recommended/minimum. */
+    val updateLevel: UpdateLevel = UpdateLevel.UP_TO_DATE,
+    /** Quando != null, o app está abaixo da versão mínima e é bloqueado. */
+    val mandatoryUpdate: MandatoryUpdateInfo? = null,
+    /** O servidor não respondeu (rede/túnel caiu). */
+    val serverOffline: Boolean = false,
     val plans: List<Plan> = emptyList(),
     val myPayments: List<Payment> = emptyList(),
     val adminPayments: List<Payment> = emptyList(),
@@ -113,28 +127,7 @@ class AppViewModel(app: Application) : AndroidViewModel(app) {
 
     init {
         viewModelScope.launch {
-            val saved = store.load()
-            _state.update { it.copy(baseUrl = saved.baseUrl, themeMode = saved.themeMode) }
-            api.configure(saved.baseUrl, saved.token)
-            if (saved.token != null) {
-                try {
-                    val me = api.me()
-                    _state.update {
-                        it.copy(
-                            token = saved.token,
-                            user = me.user,
-                            entitlements = me.entitlements,
-                            booting = false,
-                        )
-                    }
-                    afterLogin()
-                } catch (e: Exception) {
-                    if (e is ApiException && e.status == 401) store.clearToken()
-                    _state.update { it.copy(booting = false, token = null, user = null) }
-                }
-            } else {
-                _state.update { it.copy(booting = false) }
-            }
+            bootstrap()
         }
         viewModelScope.launch {
             // Decodifica os eventos fora da thread principal: o chat não congela
@@ -146,6 +139,116 @@ class AppViewModel(app: Application) : AndroidViewModel(app) {
         viewModelScope.launch {
             gateway.connected.collect { c -> _state.update { it.copy(connected = c) } }
         }
+    }
+
+    // ------------------------- Manifesto e compatibilidade -------------------
+
+    /**
+     * Boot do app: restaura a sessão e, antes disso, consulta o manifesto central
+     * (GitHub) — que descobre o endereço atual do servidor e as regras de versão.
+     * Se o app estiver abaixo da versão mínima, para no estado de atualização
+     * obrigatória (nem tenta logar: o servidor recusaria com 426).
+     */
+    private suspend fun bootstrap() {
+        val saved = store.load()
+        _state.update { it.copy(baseUrl = saved.baseUrl, themeMode = saved.themeMode) }
+        api.configure(saved.baseUrl, saved.token)
+        loadManifest(saved)
+
+        if (_state.value.mandatoryUpdate != null) {
+            _state.update { it.copy(booting = false) }
+            return
+        }
+
+        if (saved.token != null) {
+            try {
+                val me = api.me()
+                _state.update {
+                    it.copy(
+                        token = saved.token,
+                        user = me.user,
+                        entitlements = me.entitlements,
+                        booting = false,
+                    )
+                }
+                afterLogin()
+            } catch (e: Exception) {
+                if (e is ApiException && e.status == 401) store.clearToken()
+                val offline = e !is ApiException
+                _state.update { it.copy(booting = false, token = null, user = null, serverOffline = offline) }
+            }
+        } else {
+            _state.update { it.copy(booting = false) }
+        }
+    }
+
+    /**
+     * Busca o manifesto central. Políticas de falha:
+     *  - indisponível/inválido → segue o jogo (fallback aberto: NUNCA classifica
+     *    como incompatível por falta de informação); as regras chegam depois via
+     *    /app/version, que o servidor também informa;
+     *  - server_url nova (túnel girou) → o app adota sozinho quando o endereço
+     *    salvo era um túnel antigo; endereços locais (127.0.0.1/LAN) são preservados.
+     */
+    private suspend fun loadManifest(saved: SessionStore.Saved) {
+        val manifest = api.fetchManifest()
+        _state.update { it.copy(manifestChecked = true) }
+        if (manifest == null) return
+
+        val manifestUrl = manifest.serverUrl.trim()
+        val savedHost = runCatching { java.net.URI(saved.baseUrl).host }.getOrNull() ?: ""
+        if (manifestUrl.isNotEmpty() && savedHost.endsWith(".trycloudflare.com") &&
+            normalizeBaseUrl(manifestUrl) != normalizeBaseUrl(saved.baseUrl)
+        ) {
+            val url = normalizeBaseUrl(manifestUrl)
+            api.configure(url, saved.token)
+            runCatching { store.saveBaseUrl(url) }
+            _state.update { it.copy(baseUrl = url) }
+        }
+
+        _state.update { it.copy(manifest = manifest) }
+        applyVersionGate(
+            latest = manifest.latestClientVersion,
+            recommended = manifest.recommendedClientVersion,
+            minimum = manifest.minimumClientVersion,
+            message = manifest.message?.takeIf { it.isNotBlank() },
+            updateUrl = manifest.updateUrl ?: "/app/download",
+        )
+    }
+
+    /** Classifica a versão instalada diante das regras e aplica o estado (inclusive o bloqueio). */
+    private fun applyVersionGate(
+        latest: String?,
+        recommended: String?,
+        minimum: String?,
+        message: String? = null,
+        updateUrl: String? = "/app/download",
+    ) {
+        val level = Version.resolveUpdateLevel(BuildConfig.VERSION_NAME, latest, recommended, minimum)
+        val mandatory = if (level == UpdateLevel.MANDATORY) {
+            MandatoryUpdateInfo(
+                installed = BuildConfig.VERSION_NAME,
+                minimum = minimum,
+                latest = latest,
+                updateUrl = updateUrl ?: "/app/download",
+                message = message,
+            )
+        } else {
+            null
+        }
+        _state.update { it.copy(updateLevel = level, mandatoryUpdate = mandatory) }
+    }
+
+    /** Reconsulta o manifesto (botão "verificar de novo" da tela obrigatória/erro). */
+    fun retryManifest() {
+        viewModelScope.launch {
+            _state.update { it.copy(booting = true, error = null, manifestChecked = false) }
+            bootstrap()
+        }
+    }
+
+    fun clearServerOffline() {
+        _state.update { it.copy(serverOffline = false) }
     }
 
     // ----------------------------- Autenticação -----------------------------
@@ -164,11 +267,23 @@ class AppViewModel(app: Application) : AndroidViewModel(app) {
                 api.configure(url, res.token)
                 store.save(url, res.token)
                 _state.update {
-                    it.copy(loading = false, baseUrl = url, token = res.token, user = res.user)
+                    it.copy(loading = false, baseUrl = url, token = res.token, user = res.user, serverOffline = false)
                 }
                 afterLogin()
             } catch (e: Exception) {
-                _state.update { it.copy(loading = false, error = friendly(e)) }
+                // 426 do gate de versão: abre a tela de atualização obrigatória.
+                if (e is ApiException && e.status == 426) {
+                    _state.update { it.copy(loading = false, mandatoryUpdate = mandatoryInfoFrom(e)) }
+                    return@launch
+                }
+                val offline = e !is ApiException
+                _state.update {
+                    it.copy(
+                        loading = false,
+                        serverOffline = offline,
+                        error = if (offline) null else friendly(e),
+                    )
+                }
             }
         }
     }
@@ -187,11 +302,23 @@ class AppViewModel(app: Application) : AndroidViewModel(app) {
                 api.configure(url, res.token)
                 store.save(url, res.token)
                 _state.update {
-                    it.copy(loading = false, baseUrl = url, token = res.token, user = res.user)
+                    it.copy(loading = false, baseUrl = url, token = res.token, user = res.user, serverOffline = false)
                 }
                 afterLogin()
             } catch (e: Exception) {
-                _state.update { it.copy(loading = false, error = friendly(e)) }
+                // 426 do gate de versão: abre a tela de atualização obrigatória.
+                if (e is ApiException && e.status == 426) {
+                    _state.update { it.copy(loading = false, mandatoryUpdate = mandatoryInfoFrom(e)) }
+                    return@launch
+                }
+                val offline = e !is ApiException
+                _state.update {
+                    it.copy(
+                        loading = false,
+                        serverOffline = offline,
+                        error = if (offline) null else friendly(e),
+                    )
+                }
             }
         }
     }
@@ -202,9 +329,15 @@ class AppViewModel(app: Application) : AndroidViewModel(app) {
             gateway.disconnect()
             store.clearToken()
             api.configure(_state.value.baseUrl, null)
+            // Manifesto e regras de compatibilidade sobrevivem ao logout:
+            // são do app, não da sessão.
             _state.value = UiState(
                 baseUrl = _state.value.baseUrl,
                 themeMode = _state.value.themeMode,
+                manifest = _state.value.manifest,
+                manifestChecked = _state.value.manifestChecked,
+                updateLevel = _state.value.updateLevel,
+                mandatoryUpdate = _state.value.mandatoryUpdate,
                 booting = false,
             )
         }
@@ -1126,7 +1259,11 @@ class AppViewModel(app: Application) : AndroidViewModel(app) {
             _state.update { it.copy(checkingUpdate = true) }
             try {
                 val info = api.appVersion()
-                val available = info.versionCode > BuildConfig.VERSION_CODE
+                // Regras de compatibilidade informadas pelo próprio servidor
+                // (fallback quando o manifesto não respondeu).
+                applyVersionGate(info.version, info.recommendedClientVersion, info.minimumClientVersion)
+                val available = info.versionCode > BuildConfig.VERSION_CODE &&
+                    _state.value.mandatoryUpdate == null
                 val autoOpen = available && (!updateCheckDone || !silent)
                 _state.update { s ->
                     s.copy(
@@ -1219,6 +1356,26 @@ class AppViewModel(app: Application) : AndroidViewModel(app) {
             app.startActivity(intent)
         } catch (e: Exception) {
             showError(IllegalStateException("Não foi possível abrir o instalador: ${e.message}"))
+        }
+    }
+
+    /**
+     * Fluxo da tela de atualização obrigatória: garante as informações do APK
+     * (as rotas de atualização são liberadas pelo gate) e usa o mesmo download
+     * + instalador do diálogo normal, com verificação de SHA-256.
+     */
+    fun downloadMandatoryUpdate() {
+        if (_state.value.downloadingUpdate) return
+        viewModelScope.launch {
+            try {
+                if (_state.value.updateInfo == null) {
+                    val info = api.appVersion()
+                    _state.update { it.copy(updateInfo = info) }
+                }
+                downloadAndInstallUpdate()
+            } catch (e: Exception) {
+                showError(e)
+            }
         }
     }
 
@@ -1352,8 +1509,22 @@ class AppViewModel(app: Application) : AndroidViewModel(app) {
     }
 
     private fun showError(e: Throwable) {
+        // O servidor rejeitou a versão (426): em vez de snackbar, abre a tela
+        // de atualização obrigatória — o cliente não confia só em si mesmo.
+        if (e is ApiException && e.status == 426) {
+            _state.update { it.copy(mandatoryUpdate = mandatoryInfoFrom(e), error = null) }
+            return
+        }
         _state.update { it.copy(error = friendly(e)) }
     }
+
+    private fun mandatoryInfoFrom(e: ApiException) = MandatoryUpdateInfo(
+        installed = e.installedVersion ?: BuildConfig.VERSION_NAME,
+        minimum = e.minimumVersion,
+        latest = null,
+        updateUrl = e.updateUrl ?: "/app/download",
+        message = e.message,
+    )
 
     private fun friendly(e: Throwable): String = when (e) {
         is ApiException -> e.message ?: "Erro ${e.status}"

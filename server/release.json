@@ -1,8 +1,22 @@
 {
-  "version": "0.7.0",
-  "versionCode": 7,
-  "apk": "soli-0.7.0.apk",
+  "version": "0.8.0",
+  "versionCode": 8,
+  "apk": "soli-0.8.0.apk",
+  "minimumClientVersion": "0.5.0",
+  "recommendedClientVersion": "0.8.0",
   "notes": [
+    {
+      "version": "0.8.0",
+      "date": "26/12/2026",
+      "items": [
+        "Sistema de compatibilidade de versões: o Soli consulta um manifesto central (manifest.json no GitHub) na inicialização para descobrir o endereço atual do servidor e as regras de versão.",
+        "Atualizações agora têm níveis: opcional (novidades, sem pressa), recomendada (melhorias importantes, sem bloquear) e obrigatória (incompatibilidade — o app pede para atualizar antes de continuar).",
+        "Servidor também valida a versão do app: clientes abaixo da versão mínima recebem 426 Upgrade Required com as informações do que fazer, e o app abre a tela de atualização obrigatória.",
+        "Túnel Cloudflare: script server/scripts/tunnel.sh sobe o Quick Tunnel e publica o endereço novo no manifesto; o app adota o endereço atualizado sozinho na próxima abertura.",
+        "Comparação de versões é semântica (0.10.0 é maior que 0.9.0) no app e no servidor, com testes dedicados.",
+        "Tela de login avisa quando o servidor está offline/manutenção (conforme o manifesto) e mostra o endereço atual do servidor quando o endereço salvo ficou velho."
+      ]
+    },
     {
       "version": "0.7.0",
       "date": "25/12/2026",

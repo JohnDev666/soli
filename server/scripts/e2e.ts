@@ -51,10 +51,12 @@ async function api(
   path: string,
   token?: string,
   body?: unknown,
+  headers?: Record<string, string>,
 ): Promise<{ status: number; json: any }> {
   const res = await fetch(BASE + path, {
     method,
     headers: {
+      ...headers,
       ...(token ? { Authorization: `Bearer ${token}` } : {}),
       ...(body !== undefined ? { "Content-Type": "application/json" } : {}),
     },
@@ -135,6 +137,45 @@ check(
     ver.json.notes[0].items.length >= 1,
   ver.json,
 );
+check(
+  "versão informa regras de compatibilidade (mínimo e recomendada)",
+  ver.status === 200 && typeof ver.json.minimumClientVersion === "string" && typeof ver.json.recommendedClientVersion === "string",
+  { min: ver.json.minimumClientVersion, rec: ver.json.recommendedClientVersion },
+);
+
+// ---------------- Compatibilidade de versões (gate 426) ----------------
+// Cliente abaixo do mínimo é bloqueado em qualquer endpoint funcional…
+const oldClient = { "X-Client-Version": "0.4.0" };
+const blockedGuilds = await api("GET", "/guilds", adminToken, undefined, oldClient);
+check(
+  "cliente abaixo do mínimo recebe 426 Upgrade Required",
+  blockedGuilds.status === 426 && blockedGuilds.json.code === "upgrade_required",
+  blockedGuilds.json,
+);
+check(
+  "426 informa mínimo, versão instalada e link de atualização",
+  blockedGuilds.json.minimumClientVersion === ver.json.minimumClientVersion &&
+    blockedGuilds.json.installedClientVersion === "0.4.0" &&
+    typeof blockedGuilds.json.updateUrl === "string",
+  blockedGuilds.json,
+);
+const blockedLogin = await api("POST", "/auth/login", undefined, { login: `admin${suffix}`, password: "senha-forte-123" }, oldClient);
+check("login também respeita o gate de versão", blockedLogin.status === 426, blockedLogin.json);
+// …mas as rotas de atualização continuam abertas para ele conseguir atualizar.
+const oldStillGetsVersion = await api("GET", "/app/version", undefined, undefined, oldClient);
+check("rotas de atualização ficam abertas para cliente velho", oldStillGetsVersion.status === 200);
+
+// Cliente exatamente na versão mínima passa (0.5.0 é mais lenta, mas compatível).
+const minOk = await api("GET", "/guilds", adminToken, undefined, { "X-Client-Version": ver.json.minimumClientVersion });
+check("cliente exatamente na versão mínima passa", minOk.status === 200, minOk.json);
+
+// Cliente atual passa; sem cabeçalho também (modo padrão "report").
+const curOk = await api("GET", "/guilds", adminToken, undefined, { "X-Client-Version": ver.json.version });
+check("cliente na versão atual passa", curOk.status === 200);
+const noHeaderOk = await api("GET", "/guilds", adminToken);
+check("sem cabeçalho não é bloqueado (modo padrão)", noHeaderOk.status === 200);
+const garbageOk = await api("GET", "/guilds", adminToken, undefined, { "X-Client-Version": "banana" });
+check("cabeçalho inválido não é bloqueado (modo padrão)", garbageOk.status === 200);
 const dl = await fetch(BASE + "/app/download");
 if (ver.json.apkUrl) {
   const bytes = new Uint8Array(await dl.arrayBuffer());

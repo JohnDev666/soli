@@ -31,7 +31,7 @@ bun run start          # http://127.0.0.1:8787  (ou: bun run dev, com reload)
 
 - O banco fica em `server/data/soli.db` (SQLite). Backup = copiar esse arquivo.
 - **O primeiro usuário cadastrado vira administrador** e ganha o servidor padrão **Soli** com o canal `#geral` e o convite `soli`.
-- Testes: `bun test` (BR Code + lembretes do bot) e `bun scripts/e2e.ts` (API completa; sobe sozinho um servidor e um banco temporários, então pode rodar com o servidor real ligado sem medo).
+- Testes: `bun test` (SemVer compatibilidade, manifesto, BR Code + lembretes do bot) e `bun scripts/e2e.ts` (API completa; sobe sozinho um servidor e um banco temporários, então pode rodar com o servidor real ligado sem medo). Testes do app: `cd android && ./gradlew testReleaseUnitTest` (SemVer + níveis de atualização + fallbacks).
 
 ### Configurar o Pix
 
@@ -110,6 +110,97 @@ Rotas principais: `GET /friends`, `GET /users/search?q=`, `POST /friends/request
 - `release.json` (na raiz de `server/`) é o arquivo que anuncia a versão nova: `version`, `versionCode`, `apk` e `notes` (lista por versão). O `versionCode` precisa ser maior que o do app instalado para o aviso aparecer.
 - O `scripts/build-apk.sh` copia automaticamente o APK compilado para `server/data/releases/soli-<versão>.apk` e avisa se o `release.json` ainda não anuncia a versão compilada.
 
+## 6.6. Compatibilidade de versões e manifesto central (0.8.0)
+
+O Soli tem um **manifesto público** (`manifest.json` na raiz do repositório GitHub) que o app consulta na inicialização. Ele serve para duas coisas: descobrir o **endereço atual do servidor** (o Cloudflare Quick Tunnel muda a cada início) e conhecer as **regras de compatibilidade** de versão. O atualizador antigo (`release.json` + `/app/version` + tela de atualização) continua sendo o mecanismo de download/instalação — o manifesto é a camada de descoberta e decisão.
+
+```json
+{
+  "manifest_version": 1,
+  "status": "online",
+  "server_url": "https://algo.trycloudflare.com",
+  "latest_client_version": "0.8.0",
+  "recommended_client_version": "0.8.0",
+  "minimum_client_version": "0.5.0",
+  "api_version": 1,
+  "minimum_api_version": 1,
+  "update_url": "https://algo.trycloudflare.com/app/download",
+  "message": "",
+  "updated_at": "2026-12-26T00:00:00.000Z"
+}
+```
+
+### Níveis de atualização
+
+| Nível | Quando | O que o usuário vê |
+|---|---|---|
+| **Opcional** | instalada ≥ `recommended_client_version`, mas < `latest` | Faixa discreta "Novidades na versão X". Não bloqueia nada. |
+| **Recomendada** | instalada ≥ `minimum_client_version`, mas < `recommended` | Faixa destacada "Atualização recomendada" + diálogo ao abrir. Não bloqueia. |
+| **Obrigatória** | instalada < `minimum_client_version` | Tela de atualização obrigatória: o app não entra até atualizar. |
+
+Exemplo: a 0.5.0 é mais lenta que a 0.8.0, mas funciona — recebe "recomendada". Uma 0.4.x recebe "obrigatória".
+
+A comparação é **semântica e numérica** nos dois lados (0.10.0 > 0.9.0), com testes dedicados (`server/src/version.test.ts` e `android/app/src/test/…/VersionTest.kt`).
+
+### Como definir uma atualização opcional, recomendada ou obrigatória
+
+Edite `server/release.json` (é lido a cada requisição, sem reiniciar o servidor):
+
+- `minimumClientVersion` — abaixo disso: obrigatória. Só suba esse valor quando a versão antiga realmente quebrar (incompatibilidade, bug crítico, falha de segurança).
+- `recommendedClientVersion` — abaixo disso: recomendada. Ou seja: para lançar uma versão **opcional**, publique com `recommendedClientVersion` menor que `latest` (ex.: latest 0.8.1, recommended 0.8.0).
+- `minimumClientVersion: "0.0.0"` = ninguém é obrigado a atualizar.
+
+Depois, sincronize o manifesto no GitHub (passo abaixo) para o app aprender as regras novas. Mesmo sem manifesto, o app recebe as regras de `/app/version` quando conecta.
+
+### Atualizar o manifesto manualmente
+
+O manifesto é público (sem tokens nele); para editar, use o script a partir de `server/`:
+
+```bash
+bun scripts/manifest.ts --print                      # só mostra o que seria publicado
+bun scripts/manifest.ts --status maintenance --message "Volta às 20h"
+bun scripts/manifest.ts --status online
+bun scripts/manifest.ts --set-url https://x.trycloudflare.com --dry-run  # mostra o diff
+bun scripts/manifest.ts --set-url https://x.trycloudflare.com             # publica
+```
+
+O script busca o conteúdo e o **SHA atuais antes de gravar** (nada de sobrescrever o que não deve), preserva todos os campos não alterados (só o pedido + `updated_at` mudam), e as versões vêm sempre de `release.json`. Precisa de `GITHUB_TOKEN` no `server/.env` (veja `.env.example`) — o token fica **só no servidor**, o app baixa o manifesto de `raw.githubusercontent.com` sem credencial nenhuma.
+
+### Atualização automática pelo servidor (Cloudflare Quick Tunnel)
+
+```bash
+cd server
+bun src/index.ts &            # 1. API no ar (porta 8787)
+bash scripts/tunnel.sh         # 2. sobe o túnel → 3. captura a URL → 4. publica no manifesto → 5. fica rodando
+```
+
+O `tunnel.sh` espera o `https://…trycloudflare.com` aparecer no log do `cloudflared`, publica no manifesto com `--set-url` e mantém o túnel aberto. Apps que estavam com o endereço antigo (`.trycloudflare.com`) adotam o novo sozinho na próxima abertura; quem usa endereço local (`127.0.0.1:8787` ou LAN) não é mexido. Se não quiser publicar, use `bash scripts/tunnel.sh --no-publish`.
+
+### Validação no servidor (não confiamos só no app)
+
+Todo request da API envia `X-Client-Version: <versão>`; o servidor compara com `release.json:minimumClientVersion` e responde **426 Upgrade Required** para quem está abaixo — exceto `/`, `/app/version` e `/app/download`, que ficam abertas para o cliente conseguir se atualizar:
+
+```json
+{
+  "error": "Atualização obrigatória: …",
+  "code": "upgrade_required",
+  "installedClientVersion": "0.4.0",
+  "minimumClientVersion": "0.5.0",
+  "latestClientVersion": "0.8.0",
+  "updateUrl": "/app/download"
+}
+```
+
+O app interpreta esse corpo e abre a tela de atualização obrigatória. No modo padrão (`report`), clientes sem cabeçalho (curl, versões antigas) passam — use `CLIENT_VERSION_ENFORCEMENT=strict` no `.env` para exigir o cabeçalho de todo mundo.
+
+### Disponibilidade e fallback
+
+- **Manifesto indisponível / 404 / JSON inválido / timeout**: o app **não** se considera incompatível (fallback aberto) — segue com o endereço salvo e aprende as regras via `/app/version`.
+- **Manifesto diz offline/manutenção**: aviso na tela de login (não bloqueia; manifesto pode estar defasado).
+- **Servidor fora do ar**: estado "Não foi possível conectar" na tela de login com "Tentar de novo".
+- **Túnel girou**: manifesto traz o endereço novo; telas de login oferecem "usar endereço atual" e o app adota sozinho quando o salvo era um túnel antigo.
+- `api_version`/`minimum_api_version` estão no manifesto para migrações futuras (hoje: 1/1); a API segue sem prefixo de versão nas rotas.
+
 ## 6.5. Editar mensagens e reações (0.7.0)
 
 - **Segure uma mensagem**: além de copiar/apagar, quem escreveu pode **Editar** (a mensagem ganha a marca “(editada)”) e qualquer pessoa com permissão de enviar pode **reagir** com 👍 ❤️ 😂 😮 😢 🔥.
@@ -147,6 +238,7 @@ Pré-requisitos (já instalados neste Termux): `openjdk-21`, `aapt2`, Android SD
 - Loja com plano **Soli+ (R$ 9,90 / 30 dias)**, cobrança Pix manual, painel admin
 - **Soli Bot** com boas-vindas, confirmação de pagamento e lembretes de renovação/expiração
 - **Atualização dentro do app**: aviso de versão nova, changelog, download do APK pelo servidor com SHA-256 e instalador do Android
+- **Compatibilidade de versões (0.8.0)**: manifesto central no GitHub (descoberta do servidor/túnel + regras), atualizações nos níveis opcional/recomendada/obrigatória (SemVer numérico), gate no servidor com 426 e tela de bloqueio no app, script que publica o manifesto pelo túnel e fallbacks seguros (manifesto off-line nunca bloqueia)
 - Tema escuro próprio, ícone próprio — 100% nativo
 
 ## 9. Próximos passos

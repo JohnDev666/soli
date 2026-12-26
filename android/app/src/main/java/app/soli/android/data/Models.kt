@@ -1,5 +1,6 @@
 package app.soli.android.data
 
+import kotlinx.serialization.SerialName
 import kotlinx.serialization.Serializable
 import kotlinx.serialization.Transient
 
@@ -299,4 +300,37 @@ data class AppVersion(
     val sizeBytes: Long = 0,
     val sha256: String? = null,
     val notes: List<ReleaseNote> = emptyList(),
+    /** Versão mínima compatível (gate do servidor); null = sem restrição conhecida. */
+    val minimumClientVersion: String? = null,
+    /** Versão a partir da qual atualizar é "recomendado" (não obrigatório). */
+    val recommendedClientVersion: String? = null,
+    val apiVersion: Int = 1,
+)
+
+/**
+ * Manifesto central (manifest.json no GitHub): descoberta do servidor atual
+ * (túnel) + regras de compatibilidade. Campos em snake_case, como publicados.
+ */
+@Serializable
+data class AppManifest(
+    @SerialName("manifest_version") val manifestVersion: Int = 1,
+    val status: String = "online",
+    @SerialName("server_url") val serverUrl: String = "",
+    @SerialName("latest_client_version") val latestClientVersion: String? = null,
+    @SerialName("recommended_client_version") val recommendedClientVersion: String? = null,
+    @SerialName("minimum_client_version") val minimumClientVersion: String? = null,
+    @SerialName("api_version") val apiVersion: Int = 1,
+    @SerialName("minimum_api_version") val minimumApiVersion: Int = 1,
+    @SerialName("update_url") val updateUrl: String? = null,
+    val message: String? = null,
+    @SerialName("updated_at") val updatedAt: String? = null,
+)
+
+/** Dados da tela de atualização obrigatória (manifesto ou 426 do servidor). */
+data class MandatoryUpdateInfo(
+    val installed: String?,
+    val minimum: String?,
+    val latest: String?,
+    val updateUrl: String?,
+    val message: String? = null,
 )
