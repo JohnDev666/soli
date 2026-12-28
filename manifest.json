@@ -1,13 +1,13 @@
 {
   "manifest_version": 1,
   "status": "online",
-  "server_url": "https://lovers-skill-dentists-dictionary.trycloudflare.com",
+  "server_url": "https://textbooks-developmental-korean-influence.trycloudflare.com",
   "latest_client_version": "0.8.0",
   "recommended_client_version": "0.8.0",
   "minimum_client_version": "0.5.0",
   "api_version": 1,
   "minimum_api_version": 1,
-  "update_url": "https://lovers-skill-dentists-dictionary.trycloudflare.com/app/download",
+  "update_url": "https://textbooks-developmental-korean-influence.trycloudflare.com/app/download",
   "message": "",
-  "updated_at": "2026-12-28T04:31:58.271Z"
+  "updated_at": "2026-12-28T07:44:28.082Z"
 }
